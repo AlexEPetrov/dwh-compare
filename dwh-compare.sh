@@ -12,3 +12,4 @@ fi
 
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 exec .venv/bin/python -m dwh_compare "$@"
+
