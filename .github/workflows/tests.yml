@@ -1,8 +1,12 @@
 name: Tests
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   postgres:
     runs-on: ubuntu-latest
+    outputs:
+      pages_ready: ${{ steps.pages-ready.outputs.ready }}
     services:
       source:
         image: postgres:16
@@ -25,6 +29,7 @@ jobs:
           --health-cmd "pg_isready -U compare -d dwh_target"
           --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      DWH_COMPARE_E2E_ARTIFACTS: e2e-artifacts
       DWH_COMPARE_REQUIRE_E2E: '1'
       DWH_COMPARE_TEST_SOURCE_DSN: 'host=127.0.0.1 port=55432 dbname=dwh_source user=compare password=compare_test'
       DWH_COMPARE_TEST_TARGET_DSN: 'host=127.0.0.1 port=55433 dbname=dwh_target user=compare password=compare_test'
@@ -37,11 +42,70 @@ jobs:
       - name: Unit and PostgreSQL integration tests
         run: python -m pytest -q -m "not e2e"
       - name: YAML and CLI end-to-end scenarios
+        if: ${{ !cancelled() }}
         run: python -m pytest -v -m e2e --junitxml=e2e-results.xml
+      - name: Build browsable E2E report
+        id: render
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p e2e-artifacts
+          if test -f e2e-results.xml; then cp e2e-results.xml e2e-artifacts/; fi
+          python tests/e2e/evidence.py e2e-artifacts
       - name: Upload E2E results
-        if: always()
+        id: evidence
+        if: ${{ !cancelled() && steps.render.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: e2e-results
-          path: e2e-results.xml
-          if-no-files-found: warn
+          path: e2e-artifacts/
+          if-no-files-found: error
+      - name: Link evidence in job summary
+        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          {
+            echo '## E2E evidence'
+            echo "[Download this run: HTML, YAML, stdout/stderr, JSON and JUnit]($ARTIFACT_URL)"
+            echo 'Extract the ZIP and open index.html. The download is specific to this run.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Only trusted main-branch runs with the repository opt-in publish public Pages.
+      - name: Prepare GitHub Pages artifact
+        id: pages-bundle
+        if: ${{ !cancelled() && steps.render.outcome == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.E2E_PAGES_ENABLED == 'true' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: e2e-artifacts
+      - name: Mark Pages ready
+        id: pages-ready
+        if: ${{ !cancelled() && steps.pages-bundle.outcome == 'success' }}
+        run: echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+  publish-e2e:
+    name: Publish browser report
+    needs: postgres
+    if: ${{ !cancelled() && needs.postgres.outputs.pages_ready == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.E2E_PAGES_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: e2e-pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy E2E report
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Link browser report
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          {
+            echo '## Browse E2E scenarios'
+            echo "[Open HTML report in browser]($PAGE_URL)"
+            echo 'Pages displays the latest deployed run; for historical evidence use the run-specific ZIP artifact.'
+          } >> "$GITHUB_STEP_SUMMARY"

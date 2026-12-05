@@ -59,3 +59,39 @@ docker compose -f compose.test.yaml down -v
 Without DSNs the database cases skip locally, but the configuration rejection and
 list-tables CLI tests still run. CI sets `DWH_COMPARE_REQUIRE_E2E=1` to fail rather than
 silently skip the database cases. The workflow uploads the E2E JUnit report.
+
+## Browse actual inputs and outputs
+
+GitHub Actions captures every selected E2E scenario, including rejected configurations,
+`list-tables`, and each invocation of the reproducibility check. The `e2e-results`
+artifact contains an `index.html`, a page per test, the materialized YAML, exact CLI
+stdout/stderr, command, relevant environment substitutions (passwords redacted),
+full/summary JSON where produced, pytest outcome and JUnit XML. Open the job summary
+for a direct link to the run-specific ZIP, extract it, and open `index.html`.
+
+For a **direct browser link without downloading**, enable the optional Pages deployment:
+
+1. In GitHub **Settings → Pages → Build and deployment → Source**, choose **GitHub Actions**.
+2. In **Settings → Secrets and variables → Actions → Variables**, add a repository variable
+   `E2E_PAGES_ENABLED` with value `true`.
+3. Push to `main` or manually run the Tests workflow on `main`. The `Publish browser report`
+   job exposes the actual Pages URL in its environment and job summary.
+
+Pages is public on a public repository. Only synthetic CI data is published, from main
+pushes/manual runs; pull requests never deploy. This site is replaced on each deployment;
+older runs retain their own downloadable artifacts for the repository's retention period.
+Do not point the E2E fixtures at real DWH databases or publish locally captured evidence.
+A successful pytest case can legitimately have a CLI result of FAIL/ERROR/INCOMPLETE.
+Invalid configurations and `list-tables` correctly have no JSON comparison report.
+
+Local capture (use a fresh directory per run):
+
+```bash
+export DWH_COMPARE_E2E_ARTIFACTS="$PWD/e2e-artifacts"
+.venv/bin/python -m pytest -v -m e2e --junitxml=e2e-results.xml
+cp e2e-results.xml "$DWH_COMPARE_E2E_ARTIFACTS/"
+.venv/bin/python tests/e2e/evidence.py "$DWH_COMPARE_E2E_ARTIFACTS"
+# Open e2e-artifacts/index.html in a browser.
+```
+
+Capture is opt-in locally; ordinary pytest runs do not write the publication directory.

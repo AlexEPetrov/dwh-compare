@@ -14,6 +14,8 @@ from uuid import uuid4
 import pytest
 import yaml
 
+from .evidence import capture_cli
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MATRIX = yaml.safe_load((HERE / "cases.yaml").read_text(encoding="utf-8"))
@@ -105,8 +107,9 @@ def _files(tmp_path, case):
 
 
 def _cli(env, *args):
-    return subprocess.run([sys.executable, "-m", "dwh_compare", *map(str, args)], cwd=ROOT,
-                          env=env, text=True, encoding="utf-8", capture_output=True, timeout=45)
+    return capture_cli(env, args, lambda: subprocess.run(
+        [sys.executable, "-m", "dwh_compare", *map(str, args)], cwd=ROOT,
+        env=env, text=True, encoding="utf-8", capture_output=True, timeout=45))
 
 
 def _run(tmp_path, case, env):

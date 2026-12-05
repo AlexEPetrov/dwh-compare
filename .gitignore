@@ -15,3 +15,7 @@ config/registry.yaml
 !**/package.json
 .DS_Store
 .env
+
+# Local E2E evidence
+e2e-artifacts/
+e2e-results.xml
