@@ -14,7 +14,7 @@ from uuid import uuid4
 import pytest
 import yaml
 
-from .evidence import capture_cli
+from .evidence import CURRENT_CASE, capture_cli, fixture_snapshot, update_expected
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -106,18 +106,30 @@ def _files(tmp_path, case):
     return config_path, registry_path
 
 
-def _cli(env, *args):
+def _cli(env, *args, fixture=None, expected=None):
     return capture_cli(env, args, lambda: subprocess.run(
         [sys.executable, "-m", "dwh_compare", *map(str, args)], cwd=ROOT,
-        env=env, text=True, encoding="utf-8", capture_output=True, timeout=45))
+        env=env, text=True, encoding="utf-8", capture_output=True, timeout=45),
+        fixture=fixture, expected=expected)
 
 
-def _run(tmp_path, case, env):
+def _run(tmp_path, case, env, connections=None):
     cfg, reg = _files(tmp_path, case)
     full_path, summary_path = tmp_path / "report.json", tmp_path / "summary.json"
     args = [arg.replace(SCHEMA_VAR, env["E2E_SCHEMA"]) for arg in case.get("args", [])]
+    def snapshot():
+        registry = yaml.safe_load(reg.read_text(encoding="utf-8"))
+        entries = registry if isinstance(registry, list) else registry["tables"]
+        return fixture_snapshot(connections, env["E2E_SCHEMA"], entries)
+
+    # Only DB-backed tests supply the already-owned disposable fixture connections.
+    expected = {k: case[k] for k in ("exit", "status", "result", "tables", "table_statuses",
+                                    "schema_diffs", "sample_counts", "sample_fields", "error_contains", "error") if k in case}
+    if "error" in case:
+        expected.update(exit=2, no_report=True)
     proc = _cli(env, "run", "-c", cfg, "-r", reg, "-p", case.get("period", "all"),
-                "--json-out", full_path, "--json-summary", summary_path, *args)
+                "--json-out", full_path, "--json-summary", summary_path, *args,
+                fixture=snapshot if connections is not None else None, expected=expected)
     return proc, full_path, summary_path
 
 
@@ -184,11 +196,27 @@ def _assert_reports(proc, full_path, summary_path, case, env):
 @pytest.mark.integration
 @pytest.mark.parametrize("case", MATRIX["cases"], ids=lambda c: c["id"])
 def test_cli_database_case(tmp_path, databases, case):
-    base_env, _ = databases
+    base_env, connections = databases
     env = base_env.copy()
     for name in case.get("unset_env", []):
         env.pop(name, None)
-    _assert_reports(*_run(tmp_path, case, env), case, env)
+    _assert_reports(*_run(tmp_path, case, env, connections), case, env)
+    # Test the evidence itself against known fixture rows and live catalog differences.
+    evidence_dir = CURRENT_CASE.get()
+    if evidence_dir is not None:
+        captured = json.loads((evidence_dir / "invocation-01" / "fixture-data.json").read_text(encoding="utf-8"))
+        if case["id"] == "grouped-key-multiplicity":
+            table = captured["tables"][0]
+            assert table["source"]["row_count"] == table["target"]["row_count"] == 4
+            assert ["a", "10.00"] in table["source"]["rows"]
+            assert ["a", "11"] in table["target"]["rows"]
+            assert [None, "5"] in table["source"]["rows"]
+        if case["id"] == "schema-missing-column-and-precision":
+            table = captured["tables"][0]
+            assert "numeric(10,2)" in table["source"]["ddl"]
+            assert "numeric(12,3)" in table["target"]["ddl"]
+            assert any(c["name"] == "audit" for c in table["source"]["columns"])
+            assert all(c["name"] != "audit" for c in table["target"]["columns"])
 
 
 @pytest.mark.parametrize("case", MATRIX["invalid"], ids=lambda c: c["id"])
@@ -203,7 +231,11 @@ def test_cli_invalid_configuration(tmp_path, case):
 @pytest.mark.parametrize("show_all", [False, True])
 def test_list_tables(tmp_path, show_all):
     _, registry = _files(tmp_path, {})
-    proc = _cli(_env(), "list-tables", "-r", registry, *(["--all"] if show_all else []))
+    expected = {"exit": 0, "stdout_contains": ["e2e_unused.facts", "e2e_unused.clean"],
+                "stdout_absent": [] if show_all else ["not_created"]}
+    if show_all:
+        expected["stdout_contains"].append("not_created")
+    proc = _cli(_env(), "list-tables", "-r", registry, *(["--all"] if show_all else []), expected=expected)
     assert proc.returncode == 0, proc.stderr
     assert "e2e_unused.facts" in proc.stdout and "e2e_unused.clean" in proc.stdout
     assert ("not_created" in proc.stdout) is show_all
@@ -212,16 +244,17 @@ def test_list_tables(tmp_path, show_all):
 @pytest.mark.integration
 @pytest.mark.parametrize("period,offset", [("today", 0), ("yesterday", -1)])
 def test_relative_calendar_period(tmp_path, databases, period, offset):
-    env, _ = databases
+    env, connections = databases
     case = {"entry": {"table": "auto_date", "date_column": "created_at"},
             "period": period, "exit": 0, "status": "PASS"}
     before = datetime.now(timezone.utc).date() + timedelta(days=offset)
-    proc, full, summary = _run(tmp_path, case, env)
+    proc, full, summary = _run(tmp_path, case, env, connections)
     after = datetime.now(timezone.utc).date() + timedelta(days=offset)
     # The fixture has a deliberately changed row on Oct 26; remain valid even on that day.
     actual = json.loads(full.read_text(encoding="utf-8")) if full.exists() else {}
     if actual.get("period", {}).get("start") == "2026-10-26":
         case.update(exit=1, status="FAIL")
+    update_expected({"exit": case["exit"], "status": case["status"]}, env)
     report = _assert_reports(proc, full, summary, case, env)
     assert report["period"]["start"] in {before.isoformat(), after.isoformat()}
     assert report["period"]["start"] == report["period"]["end"]
@@ -256,7 +289,7 @@ def test_shared_server_two_databases(tmp_path, databases):
             "config": yaml.safe_load((HERE / "config.shared.yaml").read_text(encoding="utf-8")),
             "entry": {"table": "clean"}, "exit": 0, "status": "PASS", "result": {"matched": 2},
         }
-        _assert_reports(*_run(tmp_path, case, env), case, env)
+        _assert_reports(*_run(tmp_path, case, env, (source, target)), case, env)
     finally:
         if target is not None:
             target.close()
@@ -267,12 +300,12 @@ def test_shared_server_two_databases(tmp_path, databases):
 
 @pytest.mark.integration
 def test_report_samples_reproducible(tmp_path, databases):
-    env, _ = databases
+    env, connections = databases
     case = next(c for c in MATRIX["cases"] if c["id"] == "sample-limit-per-category")
     reports = []
     for name in ("first", "second"):
         work = tmp_path / name
         work.mkdir()
-        result = _assert_reports(*_run(work, case, env), case, env)["results"]
+        result = _assert_reports(*_run(work, case, env, connections), case, env)["results"]
         reports.append([{k: v for k, v in r.items() if k != "duration_seconds"} for r in result])
     assert reports[0] == reports[1]

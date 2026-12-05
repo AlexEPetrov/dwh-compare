@@ -1,0 +1,510 @@
+diff --git a/tests/e2e/README.md b/tests/e2e/README.md
+index 9869fe3..eb920b2 100644
+--- a/tests/e2e/README.md
++++ b/tests/e2e/README.md
+@@ -95,3 +95,26 @@ cp e2e-results.xml "$DWH_COMPARE_E2E_ARTIFACTS/"
+ ```
+ 
+ Capture is opt-in locally; ordinary pytest runs do not write the publication directory.
++
++### Input datasets and expected results in the browser
++
++With `DWH_COMPARE_E2E_ARTIFACTS` set, each database-backed CLI invocation
++captures live SOURCE and TARGET fixture tables before the CLI starts. The HTML
++scenario page shows full fixture rows (including duplicates, NULL, original numeric
++scale, technical/ignored fields), row counts, PostgreSQL types, constraints and a
++CREATE TABLE skeleton derived from catalog metadata. The raw snapshot is available
++as `fixture-data.json`. For clarity, these are **unfiltered inputs**: the CLI's
++period, WHERE, table selection and ignore rules are not reapplied to the snapshot.
++Disabled or missing tables are identified explicitly. Each side is limited to 200
++rows per table, with the full count and truncation indicator; all current fixtures
++fit. The capture only reads the schema owned by the disposable test harness,
++using its existing connections (including the shared-server test's actual target).
++Do not use this capture for production data.
++
++The Expected vs Actual panel uses the scenario's real assertions and CLI output,
++including column selection, row counts, statuses, schema differences, diagnostic
++values and validation errors. It is a readable view of declarative expectations,
++not a replacement for pytest's full assertions. Negative configuration and
++list-tables scenarios do not read database fixtures. The checked-in synthetic SQL
++files are also published under `fixtures/` for reproduction. The existing Actions
++artifact and GitHub Pages deployment automatically include the new files.
+diff --git a/tests/e2e/evidence.py b/tests/e2e/evidence.py
+index 9573cc6..280d0a8 100644
+--- a/tests/e2e/evidence.py
++++ b/tests/e2e/evidence.py
+@@ -58,7 +58,82 @@ def _arg_path(args: list[str], *flags: str) -> Path | None:
+     return None
+ 
+ 
+-def capture_cli(env: dict[str, str], args, invoke):
++def safe_data(value, env):
++    """Redact string leaves without corrupting JSON syntax or NULL values."""
++    if isinstance(value, dict):
++        return {redact(str(k), env): safe_data(v, env) for k, v in value.items()}
++    if isinstance(value, (list, tuple)):
++        return [safe_data(v, env) for v in value]
++    return redact(value, env) if isinstance(value, str) else value
++
++
++def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int = 200) -> dict:
++    """Read only the schema created by the E2E fixture, before invoking the CLI.
++
++    No arbitrary registry SQL is executed. Full fixture rows (before filters) are
++    preserved as PostgreSQL text, including numeric scale and real NULLs.
++    """
++    from psycopg2 import sql
++
++    if not re.fullmatch(r"cmp_e2e_[0-9a-f]{32}", schema):
++        raise ValueError("Refusing to capture data outside an owned E2E schema")
++    if len(connections) != 2 or limit < 1:
++        raise ValueError("Expected two fixture connections and positive row limit")
++    tables = []
++    for entry in entries:
++        if entry.get("schema") not in (schema, "${E2E_SCHEMA}"):
++            raise ValueError("Refusing to capture a registry entry outside the fixture schema")
++        table = entry["table"]
++        item = {"schema": schema, "table": table, "enabled": entry.get("enabled", True)}
++        for side, conn in zip(("source", "target"), connections, strict=True):
++            with conn.cursor() as cur:
++                cur.execute("""
++                    SELECT c.oid FROM pg_catalog.pg_class c
++                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
++                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
++                """, (schema, table))
++                relation = cur.fetchone()
++                if relation is None:
++                    item[side] = {"exists": False}
++                    continue
++                cur.execute("""
++                    SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
++                           a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid)
++                    FROM pg_catalog.pg_attribute a
++                    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
++                    WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
++                    ORDER BY a.attnum
++                """, (relation[0],))
++                columns = [{"name": name, "type": typ, "not_null": not_null, "default": default}
++                           for name, typ, not_null, default in cur.fetchall()]
++                cur.execute("""
++                    SELECT conname, pg_catalog.pg_get_constraintdef(oid)
++                    FROM pg_catalog.pg_constraint WHERE conrelid = %s ORDER BY conname
++                """, (relation[0],))
++                constraints = [{"name": name, "definition": definition} for name, definition in cur.fetchall()]
++                ident = sql.Identifier(schema, table)
++                cur.execute(sql.SQL("SELECT count(*) FROM {}").format(ident))
++                count = cur.fetchone()[0]
++                expressions = sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c["name"])) for c in columns)
++                cur.execute(sql.SQL("SELECT v FROM (SELECT ARRAY[{}]::text[] AS v FROM {}) q "
++                                    "ORDER BY pg_catalog.to_json(v)::text COLLATE \"C\" LIMIT %s").format(expressions, ident), (limit,))
++                rows = [row[0] for row in cur.fetchall()]
++                # A readable CREATE TABLE skeleton derived from the live catalogs, not the fixture script.
++                def quoted(name):
++                    return sql.Identifier(name).as_string(conn)
++                definitions = [quoted(c["name"]) + " " + c["type"] +
++                               (" DEFAULT " + c["default"] if c["default"] is not None else "") +
++                               (" NOT NULL" if c["not_null"] else "") for c in columns]
++                definitions.extend("CONSTRAINT " + quoted(c["name"]) + " " + c["definition"] for c in constraints)
++                ddl = "CREATE TABLE " + ident.as_string(conn) + " (\n    " + ",\n    ".join(definitions) + "\n);"
++                item[side] = {"exists": True, "columns": columns, "constraints": constraints, "ddl": ddl,
++                              "row_count": count, "rows": rows, "truncated": count > len(rows)}
++        tables.append(item)
++    return {"scope": "Full synthetic fixture tables before CLI period/WHERE filters; registry selection is not applied.",
++            "row_limit": limit, "tables": tables}
++
++
++def capture_cli(env: dict[str, str], args, invoke, *, fixture=None, expected=None):
+     """Capture the exact CLI invocation before assertions; leave test semantics unchanged."""
+     directory = CURRENT_CASE.get()
+     if directory is None:
+@@ -87,8 +162,12 @@ def capture_cli(env: dict[str, str], args, invoke):
+                  for k, v in sorted(env.items()) if k == "E2E_SCHEMA" or re.fullmatch(
+                      r"E2E_(SOURCE|TARGET)_(HOST|PORT|DATABASE|USER|PASSWORD|SSLMODE)", k)}
+     write_json(folder / "environment.json", variables)
++    if expected is not None:
++        write_json(folder / "expected.json", safe_data(expected, env))
+     meta = {"exit_code": None, "cli_status": None}
+     try:
++        if fixture is not None:
++            write_json(folder / "fixture-data.json", safe_data(fixture(), env))
+         proc = invoke()
+         meta["exit_code"] = proc.returncode
+         for name, value in (("stdout.txt", proc.stdout), ("stderr.txt", proc.stderr)):
+@@ -101,6 +180,9 @@ def capture_cli(env: dict[str, str], args, invoke):
+                 value = value.decode("utf-8", errors="replace")
+             (folder / name).write_text(redact(value or "", env), encoding="utf-8")
+         raise
++    except Exception as exc:
++        meta["error"] = redact(f"{type(exc).__name__}: {exc}", env)
++        raise
+     finally:
+         for name in ("report.json", "summary.json"):
+             copy(name)
+@@ -113,6 +195,130 @@ def capture_cli(env: dict[str, str], args, invoke):
+         write_json(folder / "invocation.json", meta)
+ 
+ 
++def update_expected(expected, env):
++    """Finalize expectations for the latest call (e.g. relative calendar tests)."""
++    directory = CURRENT_CASE.get()
++    if directory is not None:
++        invocations = sorted(directory.glob("invocation-*"))
++        if invocations:
++            write_json(invocations[-1] / "expected.json", safe_data(expected, env))
++
++
++def html_table(headers, rows):
++    def cell(value):
++        if value is None:
++            return "<em>NULL</em>"
++        if value == "":
++            return "<code>''</code>"
++        if isinstance(value, (dict, list, bool)):
++            value = json.dumps(value, ensure_ascii=False)
++        return escape(str(value))
++    return ("<div class='scroll'><table><thead><tr>" + "".join(f"<th>{cell(h)}</th>" for h in headers) +
++            "</tr></thead><tbody>" + "".join("<tr>" + "".join(f"<td>{cell(v)}</td>" for v in row) + "</tr>" for row in rows) +
++            "</tbody></table></div>")
++
++
++def fixture_panel(inv):
++    path = inv / "fixture-data.json"
++    data = read_json(path, None)
++    if data is None:
++        return "<p class='muted'>No fixture data captured (configuration-only test, setup failure, or capture disabled).</p>"
++    parts = ["<h3>Input data · SOURCE / TARGET</h3>", f"<p>{escape(data['scope'])}</p>",
++             f"<a href='{quote(inv.name)}/fixture-data.json'>Raw fixture data and schema (JSON)</a>"]
++    for table in data["tables"]:
++        title = f"{table['schema']}.{table['table']}"
++        parts.append(f"<h4>{escape(title)}{' (disabled)' if not table['enabled'] else ''}</h4>")
++        for side in ("source", "target"):
++            info = table[side]
++            parts.append(f"<h4>{side.upper()}</h4>")
++            if not info["exists"]:
++                parts.append("<p>Table does not exist on this side.</p>")
++                continue
++            shown = len(info["rows"])
++            parts.append(f"<p>{shown} of {info['row_count']} rows shown{' · truncated' if info['truncated'] else ''}</p>")
++            parts.append(html_table([c["name"] for c in info["columns"]], info["rows"]))
++            parts.append("<details><summary>Table structure (DDL and catalog metadata)</summary>")
++            if info.get("ddl"):
++                parts.append("<p>CREATE TABLE skeleton from live catalogs; excludes indexes and storage settings.</p>"
++                             f"<pre>{escape(info['ddl'])}</pre>")
++            parts.append(html_table(["Column", "PostgreSQL type", "NOT NULL", "Default"],
++                         [[c["name"], c["type"], c["not_null"], c["default"]] for c in info["columns"]]))
++            if info["constraints"]:
++                parts.append(html_table(["Constraint", "Definition"], [[c["name"], c["definition"]] for c in info["constraints"]]))
++            parts.append("</details>")
++    return "".join(parts)
++
++
++MISSING = object()
++
++
++def expectation_rows(expected, actual, meta, stdout, stderr):
++    """Display the declarative assertions, not a second test runner."""
++    rows = []
++    def compare(path, want, got):
++        if isinstance(want, dict) and isinstance(got, dict):
++            for k, v in want.items():
++                compare(f"{path}.{k}", v, got.get(k, MISSING))
++        else:
++            # Lists are exact-length, but dictionaries nested in lists are subsets.
++            if isinstance(want, list) and isinstance(got, list) and len(want) == len(got) and any(isinstance(x, (dict, list)) for x in want):
++                if not want:
++                    rows.append([path, want, got, "MATCH"])
++                for i, (a, b) in enumerate(zip(want, got, strict=True)):
++                    compare(f"{path}[{i}]", a, b)
++                return
++            rows.append([path, want, "<not available>" if got is MISSING else got,
++                         "NOT AVAILABLE" if got is MISSING else "MATCH" if want == got else "MISMATCH"])
++
++    if "exit" in expected:
++        compare("CLI exit code", expected["exit"], meta.get("exit_code", MISSING))
++    if "status" in expected:
++        compare("Application status", expected["status"], actual.get("status", MISSING))
++    results = actual.get("results", [])
++    first = results[0] if results else {}
++    if "result" in expected:
++        compare("results[0]", expected["result"], first)
++    for field, key in (("tables", "table"), ("table_statuses", "status")):
++        if field in expected:
++            compare(field, expected[field], [r.get(key) for r in results] if "results" in actual else MISSING)
++    if "schema_diffs" in expected:
++        compare("schema_diffs", expected["schema_diffs"], [[d["kind"], d["column"]] for d in first["schema_diffs"]] if "schema_diffs" in first else MISSING)
++    if "sample_counts" in expected:
++        from collections import Counter
++        got = dict(Counter(s["status"] for s in first["samples"])) if "samples" in first else MISSING
++        want = expected["sample_counts"]
++        rows.append(["sample_counts", want, "<not available>" if got is MISSING else got,
++                     "NOT AVAILABLE" if got is MISSING else "MATCH" if got == want else "MISMATCH"])
++    if "sample_fields" in expected:
++        changed = [s for s in first.get("samples", []) if s["status"] == "values_differ"]
++        compare("sample_fields", expected["sample_fields"], {c["column"]: [c["source"], c["target"]] for c in changed[0]["columns"]} if len(changed) == 1 else MISSING)
++    for field, text in (("error", stderr), ("error_contains", first.get("error") or "")):
++        if field in expected:
++            want = expected[field]
++            rows.append([f"{field} contains", want, text, "MATCH" if want in text else "MISMATCH"])
++    if expected.get("no_report"):
++        compare("JSON report produced", False, meta.get("report_exists", bool(actual)))
++        compare("JSON summary produced", False, meta.get("summary_exists", MISSING))
++    for field, match in (("stdout_contains", True), ("stdout_absent", False)):
++        for text in expected.get(field, []):
++            compare(f"stdout contains {text!r}", match, text in stdout)
++    return rows
++
++
++def expectations_panel(inv, meta):
++    expected = read_json(inv / "expected.json", None)
++    if expected is None:
++        return ""
++    actual = read_json(inv / "report.json", {})
++    stdout = (inv / "stdout.txt").read_text(encoding="utf-8") if (inv / "stdout.txt").exists() else ""
++    stderr = (inv / "stderr.txt").read_text(encoding="utf-8") if (inv / "stderr.txt").exists() else ""
++    observed = {**meta, "report_exists": (inv / "report.json").exists(), "summary_exists": (inv / "summary.json").exists()}
++    rows = expectation_rows(expected, actual, observed, stdout, stderr)
++    return ("<h3>Expected vs Actual</h3><p>Declarative checks shown below; pytest outcome remains authoritative, "
++            "including additional invariants and cross-invocation assertions.</p>" +
++            html_table(["Assertion", "Expected", "Actual", "Comparison"], rows) + file_panel(inv / "expected.json"))
++
++
+ STYLE = """
+ :root{color-scheme:light dark}body{font:15px/1.55 system-ui,sans-serif;max-width:1240px;margin:2rem auto;padding:0 1.2rem}a{color:#2676c6}h1,h2,h3{line-height:1.2}table{border-collapse:collapse;width:100%}th,td{padding:.55rem;text-align:left;border-bottom:1px solid #8885;vertical-align:top}th{position:sticky;top:0;background:Canvas}pre{overflow:auto;padding:1rem;background:color-mix(in srgb,CanvasText 5%,Canvas);border:1px solid #8885;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}details{margin:.6rem 0;border:1px solid #8885;border-radius:6px;padding:.6rem}summary{cursor:pointer;font-weight:600}code{overflow-wrap:anywhere}.passed{color:#16803c}.failed{color:#d34a40}.skipped{color:#a07816}.muted{opacity:.75}.badge{font-weight:700}input,select{padding:.5rem;margin:.3rem}nav{margin:1rem 0}.scroll{overflow:auto}td:first-child{overflow-wrap:anywhere}footer{margin:2rem 0;color:GrayText}
+ """
+@@ -151,6 +357,15 @@ def render(base: Path) -> None:
+     provenance = (f"<p>Commit: <code>{escape(run['GITHUB_SHA'])}</code> · "
+                   f"Run: <a href='{escape(run_url, quote=True)}'>{escape(run['GITHUB_RUN_ID'])}</a> "
+                   f"(attempt {escape(run['GITHUB_RUN_ATTEMPT'])})</p>" if run_url else "<p>Local E2E run</p>")
++    # Publish only checked-in synthetic SQL, not arbitrary files from a database or environment.
++    fixture_dir = base / "fixtures"
++    fixture_dir.mkdir(exist_ok=True)
++    names = ("common.sql", "source.sql", "target.sql")
++    for name in names:
++        path = Path(__file__).resolve().parent / name
++        if path.is_file():
++            (fixture_dir / name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
++    fixture_links = " · ".join(f"<a href='fixtures/{name}'>{name}</a>" for name in names if (fixture_dir / name).exists())
+     rows = []
+     counts: dict[str, int] = {}
+     for folder in sorted((base / "cases").glob("*")):
+@@ -163,6 +378,8 @@ def render(base: Path) -> None:
+         parts = ["<nav><a href='../../index.html'>← All scenarios</a></nav>", f"<h1>{escape(node)}</h1>", provenance,
+                  f"<p>pytest: <strong class='{escape(status)}'>{escape(status.upper())}</strong> · "
+                  f"{data.get('duration', 0):.3f}s</p>"]
++        if fixture_links:
++            parts.append("<p>Fixture SQL: " + fixture_links.replace("href='fixtures/", "href='../../fixtures/") + "</p>")
+         expected = data.get("expected", {})
+         if expected:
+             parts.append(f"<p>Expected CLI exit: <b>{escape(str(expected.get('exit', '—')))}</b> · "
+@@ -179,8 +396,12 @@ def render(base: Path) -> None:
+             parts.append(f"<h2>{escape(inv.name)} · {escape(summary)}</h2>")
+             if meta.get("error"):
+                 parts.append(f"<p>{escape(meta['error'])}</p>")
+-            for name in ("command.txt", "config.yaml", "registry.yaml", "environment.json", "stdout.txt", "stderr.txt", "report.json", "summary.json"):
+-                parts.append(file_panel(inv / name, opened=name in {"config.yaml", "registry.yaml", "stdout.txt"}))
++            for name in ("command.txt", "config.yaml", "registry.yaml", "environment.json"):
++                parts.append(file_panel(inv / name, opened=name in {"config.yaml", "registry.yaml"}))
++            parts.append(fixture_panel(inv))
++            parts.append(expectations_panel(inv, meta))
++            for name in ("stdout.txt", "stderr.txt", "report.json", "summary.json"):
++                parts.append(file_panel(inv / name, opened=name == "stdout.txt"))
+             if not (inv / "report.json").exists():
+                 parts.append("<p class='muted'>No JSON report was produced (e.g. validation rejection or CLI list command).</p>")
+         if not invocations:
+@@ -194,7 +415,7 @@ def render(base: Path) -> None:
+     links = "<a href='e2e-results.xml'>JUnit XML</a>" if (base / "e2e-results.xml").exists() else ""
+     body = ("<h1>DWH Compare · E2E evidence</h1>" + provenance +
+             "<p>Actual CLI input and output from synthetic PostgreSQL fixtures. pytest PASS and application FAIL are different: expected differences are valid tests. Passwords are redacted.</p>"
+-            f"<h2>{len(rows)} scenarios · {escape(count_text)}</h2><nav>{links}</nav>"
++            f"<h2>{len(rows)} scenarios · {escape(count_text)}</h2><nav>{links}</nav><p>Fixture SQL: {fixture_links}</p>"
+             "<label>Find scenario <input id='search' placeholder='ignore, grouped, date…'></label>"
+             "<label>pytest status <select id='status'><option value=''>All</option><option>passed</option><option>failed</option><option>skipped</option><option>unknown</option></select></label>"
+             "<div class='scroll'><table><thead><tr><th>Scenario</th><th>pytest</th><th>Actual CLI result(s)</th><th>Duration</th></tr></thead><tbody>" + "".join(rows) +
+diff --git a/tests/e2e/test_cli.py b/tests/e2e/test_cli.py
+index c4a1e94..9dda5d4 100644
+--- a/tests/e2e/test_cli.py
++++ b/tests/e2e/test_cli.py
+@@ -14,7 +14,7 @@ from uuid import uuid4
+ import pytest
+ import yaml
+ 
+-from .evidence import capture_cli
++from .evidence import CURRENT_CASE, capture_cli, fixture_snapshot, update_expected
+ 
+ HERE = Path(__file__).resolve().parent
+ ROOT = HERE.parents[1]
+@@ -106,18 +106,30 @@ def _files(tmp_path, case):
+     return config_path, registry_path
+ 
+ 
+-def _cli(env, *args):
++def _cli(env, *args, fixture=None, expected=None):
+     return capture_cli(env, args, lambda: subprocess.run(
+         [sys.executable, "-m", "dwh_compare", *map(str, args)], cwd=ROOT,
+-        env=env, text=True, encoding="utf-8", capture_output=True, timeout=45))
++        env=env, text=True, encoding="utf-8", capture_output=True, timeout=45),
++        fixture=fixture, expected=expected)
+ 
+ 
+-def _run(tmp_path, case, env):
++def _run(tmp_path, case, env, connections=None):
+     cfg, reg = _files(tmp_path, case)
+     full_path, summary_path = tmp_path / "report.json", tmp_path / "summary.json"
+     args = [arg.replace(SCHEMA_VAR, env["E2E_SCHEMA"]) for arg in case.get("args", [])]
++    def snapshot():
++        registry = yaml.safe_load(reg.read_text(encoding="utf-8"))
++        entries = registry if isinstance(registry, list) else registry["tables"]
++        return fixture_snapshot(connections, env["E2E_SCHEMA"], entries)
++
++    # Only DB-backed tests supply the already-owned disposable fixture connections.
++    expected = {k: case[k] for k in ("exit", "status", "result", "tables", "table_statuses",
++                                    "schema_diffs", "sample_counts", "sample_fields", "error_contains", "error") if k in case}
++    if "error" in case:
++        expected.update(exit=2, no_report=True)
+     proc = _cli(env, "run", "-c", cfg, "-r", reg, "-p", case.get("period", "all"),
+-                "--json-out", full_path, "--json-summary", summary_path, *args)
++                "--json-out", full_path, "--json-summary", summary_path, *args,
++                fixture=snapshot if connections is not None else None, expected=expected)
+     return proc, full_path, summary_path
+ 
+ 
+@@ -184,11 +196,27 @@ def _assert_reports(proc, full_path, summary_path, case, env):
+ @pytest.mark.integration
+ @pytest.mark.parametrize("case", MATRIX["cases"], ids=lambda c: c["id"])
+ def test_cli_database_case(tmp_path, databases, case):
+-    base_env, _ = databases
++    base_env, connections = databases
+     env = base_env.copy()
+     for name in case.get("unset_env", []):
+         env.pop(name, None)
+-    _assert_reports(*_run(tmp_path, case, env), case, env)
++    _assert_reports(*_run(tmp_path, case, env, connections), case, env)
++    # Test the evidence itself against known fixture rows and live catalog differences.
++    evidence_dir = CURRENT_CASE.get()
++    if evidence_dir is not None:
++        captured = json.loads((evidence_dir / "invocation-01" / "fixture-data.json").read_text(encoding="utf-8"))
++        if case["id"] == "grouped-key-multiplicity":
++            table = captured["tables"][0]
++            assert table["source"]["row_count"] == table["target"]["row_count"] == 4
++            assert ["a", "10.00"] in table["source"]["rows"]
++            assert ["a", "11"] in table["target"]["rows"]
++            assert [None, "5"] in table["source"]["rows"]
++        if case["id"] == "schema-missing-column-and-precision":
++            table = captured["tables"][0]
++            assert "numeric(10,2)" in table["source"]["ddl"]
++            assert "numeric(12,3)" in table["target"]["ddl"]
++            assert any(c["name"] == "audit" for c in table["source"]["columns"])
++            assert all(c["name"] != "audit" for c in table["target"]["columns"])
+ 
+ 
+ @pytest.mark.parametrize("case", MATRIX["invalid"], ids=lambda c: c["id"])
+@@ -203,7 +231,11 @@ def test_cli_invalid_configuration(tmp_path, case):
+ @pytest.mark.parametrize("show_all", [False, True])
+ def test_list_tables(tmp_path, show_all):
+     _, registry = _files(tmp_path, {})
+-    proc = _cli(_env(), "list-tables", "-r", registry, *(["--all"] if show_all else []))
++    expected = {"exit": 0, "stdout_contains": ["e2e_unused.facts", "e2e_unused.clean"],
++                "stdout_absent": [] if show_all else ["not_created"]}
++    if show_all:
++        expected["stdout_contains"].append("not_created")
++    proc = _cli(_env(), "list-tables", "-r", registry, *(["--all"] if show_all else []), expected=expected)
+     assert proc.returncode == 0, proc.stderr
+     assert "e2e_unused.facts" in proc.stdout and "e2e_unused.clean" in proc.stdout
+     assert ("not_created" in proc.stdout) is show_all
+@@ -212,16 +244,17 @@ def test_list_tables(tmp_path, show_all):
+ @pytest.mark.integration
+ @pytest.mark.parametrize("period,offset", [("today", 0), ("yesterday", -1)])
+ def test_relative_calendar_period(tmp_path, databases, period, offset):
+-    env, _ = databases
++    env, connections = databases
+     case = {"entry": {"table": "auto_date", "date_column": "created_at"},
+             "period": period, "exit": 0, "status": "PASS"}
+     before = datetime.now(timezone.utc).date() + timedelta(days=offset)
+-    proc, full, summary = _run(tmp_path, case, env)
++    proc, full, summary = _run(tmp_path, case, env, connections)
+     after = datetime.now(timezone.utc).date() + timedelta(days=offset)
+     # The fixture has a deliberately changed row on Oct 26; remain valid even on that day.
+     actual = json.loads(full.read_text(encoding="utf-8")) if full.exists() else {}
+     if actual.get("period", {}).get("start") == "2026-10-26":
+         case.update(exit=1, status="FAIL")
++    update_expected({"exit": case["exit"], "status": case["status"]}, env)
+     report = _assert_reports(proc, full, summary, case, env)
+     assert report["period"]["start"] in {before.isoformat(), after.isoformat()}
+     assert report["period"]["start"] == report["period"]["end"]
+@@ -256,7 +289,7 @@ def test_shared_server_two_databases(tmp_path, databases):
+             "config": yaml.safe_load((HERE / "config.shared.yaml").read_text(encoding="utf-8")),
+             "entry": {"table": "clean"}, "exit": 0, "status": "PASS", "result": {"matched": 2},
+         }
+-        _assert_reports(*_run(tmp_path, case, env), case, env)
++        _assert_reports(*_run(tmp_path, case, env, (source, target)), case, env)
+     finally:
+         if target is not None:
+             target.close()
+@@ -267,12 +300,12 @@ def test_shared_server_two_databases(tmp_path, databases):
+ 
+ @pytest.mark.integration
+ def test_report_samples_reproducible(tmp_path, databases):
+-    env, _ = databases
++    env, connections = databases
+     case = next(c for c in MATRIX["cases"] if c["id"] == "sample-limit-per-category")
+     reports = []
+     for name in ("first", "second"):
+         work = tmp_path / name
+         work.mkdir()
+-        result = _assert_reports(*_run(work, case, env), case, env)["results"]
++        result = _assert_reports(*_run(work, case, env, connections), case, env)["results"]
+         reports.append([{k: v for k, v in r.items() if k != "duration_seconds"} for r in result])
+     assert reports[0] == reports[1]
+diff --git a/tests/e2e/test_evidence.py b/tests/e2e/test_evidence.py
+index 6917473..e1c80ec 100644
+--- a/tests/e2e/test_evidence.py
++++ b/tests/e2e/test_evidence.py
+@@ -58,3 +58,48 @@ def test_literal_passwords_redacted():
+     assert 'literal-secret' not in evidence.redact('password: literal-secret', {})
+     assert 'dsn-secret' not in evidence.redact('password=dsn-secret', {})
+     assert 'fallback-secret' not in evidence.redact('password: ${VAR:-fallback-secret}', {})
++
++
++def test_fixture_and_expectations_render(tmp_path):
++    folder = tmp_path / 'cases' / 'fixture'
++    cfg = tmp_path / 'config.yaml'
++    cfg.write_text('password: ${E2E_SOURCE_PASSWORD}\n')
++    full = tmp_path / 'report.json'
++    env = {'E2E_SOURCE_PASSWORD': 'secret-123'}
++    snapshot = {'scope': 'Full before filters', 'row_limit': 200, 'tables': [{
++        'schema': 'demo', 'table': 'no_pk', 'enabled': True,
++        'source': {'exists': True, 'columns': [{'name': 'amount', 'type': 'numeric', 'not_null': False, 'default': None}],
++                   'constraints': [], 'ddl': 'CREATE TABLE demo.no_pk (amount numeric);',
++                   'row_count': 3, 'rows': [['10.00'], [None], ['<script>secret-123</script>']], 'truncated': False},
++        'target': {'exists': False},
++    }]}
++    expected = {'exit': 1, 'status': 'FAIL', 'result': {'matched': 2, 'ignored_columns': ['rid'], 'column_diff_counts': {'amount': 1}}}
++    def invoke():
++        full.write_text('{"status":"FAIL","results":[{"matched":1,"ignored_columns":["rid"],"column_diff_counts":{}}]}')
++        return subprocess.CompletedProcess([], 1, 'RESULT: FAIL', '')
++    token = evidence.CURRENT_CASE.set(folder)
++    try:
++        evidence.capture_cli(env, ['run', '-c', cfg, '--json-out', full], invoke, fixture=lambda: snapshot, expected=expected)
++    finally:
++        evidence.CURRENT_CASE.reset(token)
++    evidence.render(tmp_path)
++    inv = folder / 'invocation-01'
++    data = evidence.read_json(inv / 'fixture-data.json', {})
++    assert data['tables'][0]['source']['rows'][:2] == [['10.00'], [None]]
++    assert 'secret-123' not in (inv / 'fixture-data.json').read_text()
++    page = (folder / 'index.html').read_text()
++    for value in ('SOURCE', 'TARGET', '10.00', '<em>NULL</em>', 'Table does not exist', 'CREATE TABLE',
++                  'Expected vs Actual', 'results[0].matched', 'MISMATCH', 'NOT AVAILABLE', 'MATCH',
++                  'invocation-01/fixture-data.json', 'invocation-01/expected.json', '&lt;script&gt;', '../../fixtures/source.sql'):
++        assert value in page
++    assert 'secret-123' not in page
++    assert (tmp_path / 'fixtures/source.sql').is_file()
++
++
++def test_validation_and_sample_count_expectations():
++    rows = evidence.expectation_rows({'exit': 2, 'error': 'bad config', 'no_report': True}, {},
++                                    {'exit_code': 2, 'summary_exists': False}, '', 'bad config: invalid YAML')
++    assert len(rows) == 4 and all(r[-1] == 'MATCH' for r in rows)
++    rows = evidence.expectation_rows({'sample_counts': {'values_differ': 1}},
++                                    {'results': [{'samples': [{'status': 'values_differ'}, {'status': 'missing_in_source'}]}]}, {}, '', '')
++    assert rows[0][-1] == 'MISMATCH'

@@ -58,3 +58,48 @@ def test_literal_passwords_redacted():
     assert 'literal-secret' not in evidence.redact('password: literal-secret', {})
     assert 'dsn-secret' not in evidence.redact('password=dsn-secret', {})
     assert 'fallback-secret' not in evidence.redact('password: ${VAR:-fallback-secret}', {})
+
+
+def test_fixture_and_expectations_render(tmp_path):
+    folder = tmp_path / 'cases' / 'fixture'
+    cfg = tmp_path / 'config.yaml'
+    cfg.write_text('password: ${E2E_SOURCE_PASSWORD}\n')
+    full = tmp_path / 'report.json'
+    env = {'E2E_SOURCE_PASSWORD': 'secret-123'}
+    snapshot = {'scope': 'Full before filters', 'row_limit': 200, 'tables': [{
+        'schema': 'demo', 'table': 'no_pk', 'enabled': True,
+        'source': {'exists': True, 'columns': [{'name': 'amount', 'type': 'numeric', 'not_null': False, 'default': None}],
+                   'constraints': [], 'ddl': 'CREATE TABLE demo.no_pk (amount numeric);',
+                   'row_count': 3, 'rows': [['10.00'], [None], ['<script>secret-123</script>']], 'truncated': False},
+        'target': {'exists': False},
+    }]}
+    expected = {'exit': 1, 'status': 'FAIL', 'result': {'matched': 2, 'ignored_columns': ['rid'], 'column_diff_counts': {'amount': 1}}}
+    def invoke():
+        full.write_text('{"status":"FAIL","results":[{"matched":1,"ignored_columns":["rid"],"column_diff_counts":{}}]}')
+        return subprocess.CompletedProcess([], 1, 'RESULT: FAIL', '')
+    token = evidence.CURRENT_CASE.set(folder)
+    try:
+        evidence.capture_cli(env, ['run', '-c', cfg, '--json-out', full], invoke, fixture=lambda: snapshot, expected=expected)
+    finally:
+        evidence.CURRENT_CASE.reset(token)
+    evidence.render(tmp_path)
+    inv = folder / 'invocation-01'
+    data = evidence.read_json(inv / 'fixture-data.json', {})
+    assert data['tables'][0]['source']['rows'][:2] == [['10.00'], [None]]
+    assert 'secret-123' not in (inv / 'fixture-data.json').read_text()
+    page = (folder / 'index.html').read_text()
+    for value in ('SOURCE', 'TARGET', '10.00', '<em>NULL</em>', 'Table does not exist', 'CREATE TABLE',
+                  'Expected vs Actual', 'results[0].matched', 'MISMATCH', 'NOT AVAILABLE', 'MATCH',
+                  'invocation-01/fixture-data.json', 'invocation-01/expected.json', '&lt;script&gt;', '../../fixtures/source.sql'):
+        assert value in page
+    assert 'secret-123' not in page
+    assert (tmp_path / 'fixtures/source.sql').is_file()
+
+
+def test_validation_and_sample_count_expectations():
+    rows = evidence.expectation_rows({'exit': 2, 'error': 'bad config', 'no_report': True}, {},
+                                    {'exit_code': 2, 'summary_exists': False}, '', 'bad config: invalid YAML')
+    assert len(rows) == 4 and all(r[-1] == 'MATCH' for r in rows)
+    rows = evidence.expectation_rows({'sample_counts': {'values_differ': 1}},
+                                    {'results': [{'samples': [{'status': 'values_differ'}, {'status': 'missing_in_source'}]}]}, {}, '', '')
+    assert rows[0][-1] == 'MISMATCH'

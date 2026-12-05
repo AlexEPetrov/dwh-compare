@@ -95,3 +95,26 @@ cp e2e-results.xml "$DWH_COMPARE_E2E_ARTIFACTS/"
 ```
 
 Capture is opt-in locally; ordinary pytest runs do not write the publication directory.
+
+### Input datasets and expected results in the browser
+
+With `DWH_COMPARE_E2E_ARTIFACTS` set, each database-backed CLI invocation
+captures live SOURCE and TARGET fixture tables before the CLI starts. The HTML
+scenario page shows full fixture rows (including duplicates, NULL, original numeric
+scale, technical/ignored fields), row counts, PostgreSQL types, constraints and a
+CREATE TABLE skeleton derived from catalog metadata. The raw snapshot is available
+as `fixture-data.json`. For clarity, these are **unfiltered inputs**: the CLI's
+period, WHERE, table selection and ignore rules are not reapplied to the snapshot.
+Disabled or missing tables are identified explicitly. Each side is limited to 200
+rows per table, with the full count and truncation indicator; all current fixtures
+fit. The capture only reads the schema owned by the disposable test harness,
+using its existing connections (including the shared-server test's actual target).
+Do not use this capture for production data.
+
+The Expected vs Actual panel uses the scenario's real assertions and CLI output,
+including column selection, row counts, statuses, schema differences, diagnostic
+values and validation errors. It is a readable view of declarative expectations,
+not a replacement for pytest's full assertions. Negative configuration and
+list-tables scenarios do not read database fixtures. The checked-in synthetic SQL
+files are also published under `fixtures/` for reproduction. The existing Actions
+artifact and GitHub Pages deployment automatically include the new files.
