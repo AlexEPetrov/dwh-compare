@@ -1,0 +1,36 @@
+name: Tests
+on: [push, pull_request]
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      source:
+        image: postgres:16
+        env:
+          POSTGRES_USER: compare
+          POSTGRES_PASSWORD: compare_test
+          POSTGRES_DB: dwh_source
+        ports: ['55432:5432']
+        options: >-
+          --health-cmd "pg_isready -U compare -d dwh_source"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+      target:
+        image: postgres:16
+        env:
+          POSTGRES_USER: compare
+          POSTGRES_PASSWORD: compare_test
+          POSTGRES_DB: dwh_target
+        ports: ['55433:5432']
+        options: >-
+          --health-cmd "pg_isready -U compare -d dwh_target"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      DWH_COMPARE_TEST_SOURCE_DSN: 'host=127.0.0.1 port=55432 dbname=dwh_source user=compare password=compare_test'
+      DWH_COMPARE_TEST_TARGET_DSN: 'host=127.0.0.1 port=55433 dbname=dwh_target user=compare password=compare_test'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m pytest -q

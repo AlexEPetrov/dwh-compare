@@ -24,7 +24,7 @@ def _expand_env(value: str) -> str:
             return env
         if default is not None:
             return default
-        return m.group(0)
+        raise ValueError(f"Required environment variable is not set: {name}")
 
     return _ENV_PATTERN.sub(repl, value)
 
@@ -40,8 +40,11 @@ def _expand_tree(obj: Any) -> Any:
 
 
 def _load_yaml(path: Path) -> Any:
-    with path.open(encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+    try:
+        with path.open(encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}") from exc
     return _expand_tree(data)
 
 

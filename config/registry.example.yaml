@@ -2,7 +2,7 @@
 # Поля не перечисляются: в MD5 всё, кроме ignore (config.yaml).
 #
 # keys — бизнес-ключ матчинга (не PK). Если PK = rid/id и он в ignore,
-# без keys будет MD5-only (наборы хешей, без diff по полям одной строки).
+# без keys будет multiset (с учётом кратности строк).
 
 tables:
   - schema: mart
@@ -11,6 +11,8 @@ tables:
     keys:
       - order_nk
     date_column: created_at
+    # mode: unique_key
+    # include_columns: [id]  # вернуть поле из глобального ignore
     # ignore_columns:
     #   - ingest_ts
 

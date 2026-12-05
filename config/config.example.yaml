@@ -17,11 +17,9 @@ target_database: ${DWH_TARGET_DB:-dwh_test}
 ignore_columns:
   - id
   - rid          # surrogate PK — ignored for matching & MD5
-  - source_id
   - created_at
   - modified_at
   - updated_at
-  - deleted_at
   - created_by
   - modified_by
   - updated_by
@@ -32,8 +30,13 @@ ignore_columns:
   - _updated_at
 
 
-# Differing key samples kept in the report
+# Sample limit per difference category (not a limit on counts)
 sample_limit: 20
 
 # Rows per round-trip from each server-side cursor
 fetch_size: 10000
+
+# Calendar boundaries for date/timestamptz filters; hashing always uses UTC.
+period_timezone: UTC
+# Bound each SQL statement; 0 disables the timeout.
+statement_timeout_ms: 300000

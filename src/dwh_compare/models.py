@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 
 DEFAULT_IGNORE_COLUMNS: frozenset[str] = frozenset(
     {
         "id",
         "rid",
-        "source_id",
         "created_at",
         "modified_at",
         "updated_at",
-        "deleted_at",
         "created_by",
         "modified_by",
         "updated_by",
@@ -38,44 +37,39 @@ DEFAULT_DATE_CANDIDATES: tuple[str, ...] = (
 )
 
 
-class ServerConfig(BaseModel):
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class ServerConfig(StrictModel):
     host: str = "localhost"
-    port: int = 5432
+    port: int = Field(default=5432, ge=1, le=65535)
     user: str
-    password: str = ""
+    password: str = Field(default="", repr=False)
     sslmode: str | None = None
-    connect_timeout: int = 30
+    connect_timeout: int = Field(default=30, gt=0)
 
 
-class DatabaseConfig(BaseModel):
+class DatabaseConfig(StrictModel):
     host: str = "localhost"
-    port: int = 5432
+    port: int = Field(default=5432, ge=1, le=65535)
     database: str
     user: str
-    password: str = ""
+    password: str = Field(default="", repr=False)
     sslmode: str | None = None
-    connect_timeout: int = 30
+    connect_timeout: int = Field(default=30, gt=0)
 
     @classmethod
     def from_server(cls, server: ServerConfig, database: str) -> DatabaseConfig:
         return cls(database=database, **server.model_dump())
 
-    def dsn(self) -> str:
-        parts = [
-            f"host={self.host}",
-            f"port={self.port}",
-            f"dbname={self.database}",
-            f"user={self.user}",
-            f"connect_timeout={self.connect_timeout}",
-        ]
-        if self.password:
-            parts.append(f"password={self.password}")
-        if self.sslmode:
-            parts.append(f"sslmode={self.sslmode}")
-        return " ".join(parts)
+    def connection_kwargs(self) -> dict[str, Any]:
+        values = self.model_dump(exclude_none=True)
+        values["dbname"] = values.pop("database")
+        return values
 
 
-class AppConfig(BaseModel):
+class AppConfig(StrictModel):
     server: ServerConfig | None = None
     source_database: str | None = None
     target_database: str | None = None
@@ -86,14 +80,29 @@ class AppConfig(BaseModel):
         default_factory=lambda: sorted(DEFAULT_IGNORE_COLUMNS),
         description="Technical columns excluded from MD5",
     )
-    sample_limit: int | None = 20
-    fetch_size: int = 10_000
+    sample_limit: int | None = Field(default=20, ge=0)
+    fetch_size: int = Field(default=10_000, gt=0)
+    statement_timeout_ms: int = Field(default=300_000, ge=0)
+    period_timezone: str = "UTC"
+
+    @field_validator("period_timezone")
+    @classmethod
+    def valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("period_timezone must be an IANA timezone") from exc
+        return value
 
     @model_validator(mode="after")
     def resolve_endpoints(self) -> AppConfig:
+        explicit = self.source is not None or self.target is not None
+        shared = any(v is not None for v in (self.server, self.source_database, self.target_database))
+        if explicit and shared:
+            raise ValueError("Use either source/target or server/database blocks, not both")
         if self.source is not None and self.target is not None:
             return self
-        if self.server and self.source_database and self.target_database:
+        if not explicit and self.server and self.source_database and self.target_database:
             object.__setattr__(
                 self, "source", DatabaseConfig.from_server(self.server, self.source_database)
             )
@@ -117,7 +126,7 @@ class AppConfig(BaseModel):
         return self.target
 
 
-class TableEntry(BaseModel):
+class TableEntry(StrictModel):
     """Table from registry. Fields to compare are NOT listed — all except ignore."""
 
     schema_name: str = Field(alias="schema")
@@ -126,11 +135,36 @@ class TableEntry(BaseModel):
     # Optional override; by default PK is taken from Postgres
     keys: list[str] | None = None
     ignore_columns: list[str] = Field(default_factory=list)
+    include_columns: list[str] = Field(default_factory=list)
+    mode: Literal["auto", "unique_key", "grouped_key", "multiset"] = "auto"
+    auto_date_column: bool = False
     date_column: str | None = None
     where: str | None = None
     label: str | None = None
 
-    model_config = {"populate_by_name": True}
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="after")
+    def validate_entry(self) -> TableEntry:
+        if not self.schema_name.strip() or not self.table.strip():
+            raise ValueError("schema and table must not be empty")
+        if self.date_column is not None and not self.date_column.strip():
+            raise ValueError("date_column must not be empty")
+        if self.where is not None and not self.where.strip():
+            raise ValueError("where must not be empty")
+        for name in ("keys", "ignore_columns", "include_columns"):
+            values = getattr(self, name) or []
+            if any(not v.strip() for v in values) or len(values) != len(set(values)):
+                raise ValueError(f"{name} contains empty or duplicate names")
+        if self.keys == []:
+            raise ValueError("Use mode: multiset instead of an empty keys list")
+        if self.mode == "multiset" and self.keys is not None:
+            raise ValueError("multiset mode cannot specify keys")
+        if self.mode == "grouped_key" and self.keys is None:
+            raise ValueError("grouped_key requires explicit keys")
+        if {c.lower() for c in self.ignore_columns} & {c.lower() for c in self.include_columns}:
+            raise ValueError("include_columns conflicts with table ignore_columns")
+        return self
 
     @property
     def full_name(self) -> str:
@@ -141,11 +175,21 @@ class TableEntry(BaseModel):
         return self.label or self.full_name
 
     def effective_ignore(self, global_ignore: list[str]) -> set[str]:
-        return {c.lower() for c in global_ignore} | {c.lower() for c in self.ignore_columns}
+        return (
+            {c.lower() for c in global_ignore} | {c.lower() for c in self.ignore_columns}
+        ) - {c.lower() for c in self.include_columns}
 
 
-class Registry(BaseModel):
+class Registry(StrictModel):
     tables: list[TableEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def unique_tables(self) -> Registry:
+        names = [t.full_name for t in self.tables]
+        labels = [t.display_name for t in self.tables]
+        if len(names) != len(set(names)) or len(labels) != len(set(labels)):
+            raise ValueError("Duplicate table or report label in registry")
+        return self
 
     def enabled_tables(
         self,
@@ -155,9 +199,15 @@ class Registry(BaseModel):
         result = [t for t in self.tables if t.enabled]
         if schemas:
             schema_set = {s.lower() for s in schemas}
+            unknown = schema_set - {t.schema_name.lower() for t in result}
+            if unknown:
+                raise ValueError(f"Unknown or disabled selected schemas: {', '.join(sorted(unknown))}")
             result = [t for t in result if t.schema_name.lower() in schema_set]
         if only:
             names = {n.lower() for n in only}
+            unknown = names - {name.lower() for t in result for name in (t.full_name, t.table)}
+            if unknown:
+                raise ValueError(f"Unknown or disabled selected tables: {', '.join(sorted(unknown))}")
             result = [
                 t
                 for t in result
@@ -200,9 +250,9 @@ class Period(BaseModel):
         d = date.fromisoformat(value)
         return cls(start=d, end=d)
 
-    def as_datetimes(self) -> tuple[datetime, datetime]:
-        start_dt = datetime.combine(self.start, datetime.min.time())
-        end_dt = datetime.combine(self.end + timedelta(days=1), datetime.min.time())
+    def as_datetimes(self, tz: ZoneInfo | None = None) -> tuple[datetime, datetime]:
+        start_dt = datetime.combine(self.start, datetime.min.time(), tzinfo=tz)
+        end_dt = datetime.combine(self.end + timedelta(days=1), datetime.min.time(), tzinfo=tz)
         return start_dt, end_dt
 
 
@@ -213,50 +263,95 @@ class ColumnDiff(BaseModel):
 
 
 class RowDiff(BaseModel):
-    status: str  # missing_in_target | missing_in_source | values_differ
+    status: Literal["missing_in_target", "missing_in_source", "values_differ"]
     key: dict[str, Any] = Field(default_factory=dict)
-    # Only columns whose values differ (or all payload if row is missing on one side)
+    count: int = 1
+    source_hash: str | None = None
+    target_hash: str | None = None
     columns: list[ColumnDiff] = Field(default_factory=list)
+
+
+class SchemaDiff(BaseModel):
+    kind: str
+    column: str | None = None
+    source: Any = None
+    target: Any = None
+
+
+class DuplicateKey(BaseModel):
+    key: dict[str, Any]
+    source_count: int
+    target_count: int
 
 
 class TableResult(BaseModel):
     table: str
-    status: str  # ok | differ | error | skipped
-    source_count: int = 0
-    target_count: int = 0
-    matched: int = 0
-    missing_in_target: int = 0
-    missing_in_source: int = 0
-    values_differ: int = 0
+    status: Literal["ok", "differ", "error", "skipped"]
+    mode: str | None = None
+    schema_status: Literal["pass", "fail", "not_checked"] = "not_checked"
+    data_status: Literal["pass", "fail", "invalid_key", "not_checked"] = "not_checked"
+    source_count: int | None = None
+    target_count: int | None = None
+    matched: int | None = None
+    missing_in_target: int | None = None
+    missing_in_source: int | None = None
+    values_differ: int | None = None
+    source_duplicate_keys: int = 0
+    target_duplicate_keys: int = 0
+    source_duplicate_rows: int = 0
+    target_duplicate_rows: int = 0
+    duplicate_samples: list[DuplicateKey] = Field(default_factory=list)
+    schema_diffs: list[SchemaDiff] = Field(default_factory=list)
     samples: list[RowDiff] = Field(default_factory=list)
+    column_diff_counts: dict[str, int] | None = None
     error: str | None = None
     compared_columns: list[str] = Field(default_factory=list)
+    key_columns: list[str] = Field(default_factory=list)
+    ignored_columns: list[str] = Field(default_factory=list)
     date_column: str | None = None
+    where: str | None = None
+    duration_seconds: float | None = None
 
     @property
     def has_diffs(self) -> bool:
-        return (
-            self.missing_in_target > 0
-            or self.missing_in_source > 0
-            or self.values_differ > 0
-            or self.status == "error"
-        )
+        return self.status in {"differ", "error"}
 
 
 class RunReport(BaseModel):
     started_at: datetime
     finished_at: datetime | None = None
     period: Period | None = None
+    period_timezone: str = "UTC"
+    source_snapshot: dict[str, str] | None = None
+    target_snapshot: dict[str, str] | None = None
     results: list[TableResult] = Field(default_factory=list)
 
+    @computed_field
+    @property
+    def status(self) -> Literal["PASS", "FAIL", "ERROR", "INCOMPLETE"]:
+        if any(r.status == "error" for r in self.results):
+            return "ERROR"
+        if any(r.status == "skipped" for r in self.results) or not self.results:
+            return "INCOMPLETE"
+        if any(r.status == "differ" for r in self.results):
+            return "FAIL"
+        return "PASS"
+
+    @computed_field
     @property
     def ok(self) -> bool:
-        return all(not r.has_diffs for r in self.results)
+        return self.status == "PASS"
 
+    def exit_code(self, fail_on_diff: bool = True) -> int:
+        return {"PASS": 0, "FAIL": 1 if fail_on_diff else 0,
+                "ERROR": 2, "INCOMPLETE": 3}[self.status]
+
+    @computed_field
     @property
     def summary(self) -> dict[str, int]:
         return {
             "tables": len(self.results),
+            "data_checked": sum(r.data_status in {"pass", "fail"} for r in self.results),
             "ok": sum(1 for r in self.results if r.status == "ok"),
             "differ": sum(1 for r in self.results if r.status == "differ"),
             "error": sum(1 for r in self.results if r.status == "error"),

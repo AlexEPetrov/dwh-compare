@@ -1,0 +1,2682 @@
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d74df85714d41c63babddf40d50094c46ca8b880
+--- /dev/null
++++ b/.github/workflows/tests.yml
+@@ -0,0 +1,36 @@
++name: Tests
++on: [push, pull_request]
++jobs:
++  postgres:
++    runs-on: ubuntu-latest
++    services:
++      source:
++        image: postgres:16
++        env:
++          POSTGRES_USER: compare
++          POSTGRES_PASSWORD: compare_test
++          POSTGRES_DB: dwh_source
++        ports: ['55432:5432']
++        options: >-
++          --health-cmd "pg_isready -U compare -d dwh_source"
++          --health-interval 2s --health-timeout 5s --health-retries 30
++      target:
++        image: postgres:16
++        env:
++          POSTGRES_USER: compare
++          POSTGRES_PASSWORD: compare_test
++          POSTGRES_DB: dwh_target
++        ports: ['55433:5432']
++        options: >-
++          --health-cmd "pg_isready -U compare -d dwh_target"
++          --health-interval 2s --health-timeout 5s --health-retries 30
++    env:
++      DWH_COMPARE_TEST_SOURCE_DSN: 'host=127.0.0.1 port=55432 dbname=dwh_source user=compare password=compare_test'
++      DWH_COMPARE_TEST_TARGET_DSN: 'host=127.0.0.1 port=55433 dbname=dwh_target user=compare password=compare_test'
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-python@v5
++        with:
++          python-version: '3.12'
++      - run: python -m pip install -r requirements.txt pytest
++      - run: python -m pytest -q
+diff --git a/README.md b/README.md
+index 2a1e1f70b656c79d3a2e4825a4024722757cc1a7..492a9fa6cec56ecb32fb96286753ec1798896040 100644
+--- a/README.md
++++ b/README.md
+@@ -1,80 +1,133 @@
+-# dwh-compare
++# dwh-compare 0.2
+ 
+-Проверка воспроизводимости DWH: одинаковые ли данные на двух PostgreSQL (prod ↔ test).
++Детерминированная проверка воспроизводимости DWH: сравнение содержимого двух PostgreSQL (prod ↔ test). Python 3.12, PostgreSQL 13+; интеграционный набор рассчитан на PostgreSQL 16.
+ 
+-**Python 3.12.** В реестре — список таблиц. Поля для сравнения не перечисляются: в MD5 идут все колонки, кроме ignore.
+-
+-## Установка
++## Установка и запуск
+ 
+ ```bash
+ ./setup.sh
+-./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p yesterday
++./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p yesterday \
++  --json-out report.json --json-summary summary.json
+ ```
+ 
+-## Конфиг
++Используйте учётные записи только для чтения с доступом ко всем проверяемым строкам и колонкам. Сравнение выполняется в read-only транзакциях; если row-level security скрывает строки, инструмент возвращает ошибку, а не сравнивает неполную выборку.
++
++## Конфигурация
++
++`config/config.yaml` поддерживает общий `server` + `source_database` / `target_database` или два полных блока `source` / `target`. Пример — в `config/config.example.yaml`. Секреты можно передавать через `${VAR}` или `${VAR:-default}`. Неизвестные параметры и отсутствующие обязательные переменные — ошибки конфигурации.
+ 
+-### `config/config.yaml`
++```yaml
++# Дополнительные параметры config.yaml
++ignore_columns: [rid, created_at, updated_at]
++period_timezone: Europe/Moscow
++fetch_size: 10000
++sample_limit: 20
++statement_timeout_ms: 300000
++```
+ 
+-- `server` + `source_database` / `target_database` (один хост, две БД)
+-- `ignore_columns` — техполя, не входят в MD5 и **не используются как ключ матчинга** (`id`, `rid`, `created_at`, …)
++`sample_limit` ограничивает примеры **по каждой категории** (отсутствующие на source, отсутствующие на target, изменённые строки и дубли ключей), но не итоговые счётчики. `null` — без лимита; `0` — без примеров. Статистика по полям изменённых строк с уникальным ключом рассчитывается независимо от лимита примеров. `statement_timeout_ms: 0` отключает тайм-аут SQL.
+ 
+-### `config/registry.yaml`
++### Реестр
+ 
+ ```yaml
+ tables:
+   - schema: mart
+     table: orders
+-    enabled: true
+-    # Бизнес-ключ (рекомендуется, если PK = rid/id в ignore)
+-    keys:
+-      - order_nk
+-    # Поле фильтра периода (-p yesterday / дата)
+-    date_column: created_at   # load-time или business-date — на ваш выбор
+-    # ignore_columns:         # доп. ignore только для этой таблицы
+-    #   - ingest_ts
+-    # where: "status <> 'draft'"
++    keys: [order_nk]
++    mode: unique_key
++    date_column: created_at
++    ignore_columns: [ingest_ts]
++    include_columns: [source_id] # вернуть глобально исключённое поле
++    where: "status <> 'draft'"
++
++  - schema: mart
++    table: shipments
++    keys: [contract_nk, delivery_month]
++    mode: grouped_key
++    date_column: delivery_month
++
++  - schema: mart
++    table: events
++    mode: multiset
++    date_column: event_date
+ ```
+ 
+-| Поле | Зачем |
+-|------|--------|
+-| `keys` | Бизнес-ключ матчинга строк. Составной — список. **Не должен быть в ignore.** |
+-| `date_column` | Колонка для `-p` (окно прихода или бизнес-дата — решаете вы) |
+-| `ignore_columns` | Доп. техполя поверх глобального ignore |
+-| `where` | Доп. фильтр на обеих сторонах |
+-| `enabled` | `false` — не проверять |
++Все поля, кроме исключённых, сравниваются автоматически. `include_columns` отменяет глобальные исключения для конкретной таблицы; это не allowlist. Имена объектов, ключей и дат — точные PostgreSQL identifiers, ignore/include — без учёта регистра. `where` — доверенный SQL-предикат разработчика, одинаковый для обеих сторон; он должен быть детерминированным и не зависеть от времени или случайных значений.
+ 
+-## Как сравнивает
++### Режимы
+ 
+-1. Ключ строк:
+-   - если задан `keys:` — по нему;
+-   - иначе PRIMARY KEY из Postgres;
+-   - колонки из ignore из ключа выкидываются.
+-2. Если usable-ключа не осталось (типично: PK=`rid`, он в ignore) → режим **MD5-only**: сравниваются наборы хешей строк, без «поле X изменилось».
+-3. Payload = все колонки минус ignore минус ключ → `md5` на стороне Postgres.
+-4. При том же ключе и разном MD5 в Diffs — **только отличающиеся поля**.
++| Режим | Семантика |
++|---|---|
++| `auto` (default) | Явные `keys` или PK → `unique_key`; если PK отсутствует или полностью исключён → `multiset` |
++| `unique_key` | Полный бизнес-ключ уникален на каждой стороне. Дубли делают результат `FAIL`, `data_status=invalid_key` |
++| `grouped_key` | Явные ключи; сравниваются мультимножества payload внутри каждого ключа. Дубли допустимы и отражаются в отчёте |
++| `multiset` | Нет ключа; сравнивается мультимножество всех включённых колонок, включая кратность одинаковых строк |
+ 
+-Для нормального матчинга на DWH почти всегда нужен явный бизнес-ключ:
++Ключ никогда не сокращается. Если часть автоматического PK исключена, требуется явное решение: другой полный ключ, `include_columns` или `mode: multiset`. Явный ключ с исключённой колонкой — ошибка. `NULL` в ключе сравнивается как отдельное значение; повтор того же ключа (включая NULL) считается дублем в `unique_key`.
+ 
+-```yaml
+-keys:
+-  - order_nk
++## Что означает результат
++
++1. Проверка схемы: имена включённых колонок (порядок неважен), типы и typmod (включая precision/scale), nullable, домены, collation и PK. Явная дата/ключ также участвуют в проверке, даже если дата исключена из payload. При несовместимости схема получает `fail`, данные — `not_checked`, счётчики — `null`. Это не полный DDL diff (индексы, определения доменов, default/check/FK, collation implementation и view SQL не сравниваются).
++2. Ключ и payload сериализуются в однозначный JSON-массив текстовых значений и настоящих NULL. Числовой scale нормализуется только в дробной части; float использует полную точность PostgreSQL. Формат дат, timezone, interval и bytea фиксируется на уровне сессии. JSON сравнивается текстово, JSONB — по его PostgreSQL-представлению; массивы — по точному текстовому представлению с границами (без рекурсивной нормализации scale). Неизвестные/нестандартные типы возвращают ошибку до появления явно протестированной политики.
++3. На клиент передаются ключи и MD5 payload; сравниваются количества в мультимножествах. MD5 используется как некриптографический fingerprint: совпадение хеша — вероятностная, а не математическая гарантия. Это не проверка против намеренно сформированных коллизий.
++4. Диагностика использует ту же сериализацию, тот же фильтр, тот же snapshot. В `unique_key` по всем изменённым строкам рассчитываются точные счётчики различий по полям. В grouped/multiset остатки показываются как отсутствующие строки с кратностью, без произвольного сопоставления изменённых строк. Значения в JSON — канонические строки либо `null`, отсутствие строки определяется статусом примера.
++
++Для выполненного сравнения выполняется инвариант:
++
++```text
++source_count = matched + values_differ + missing_in_target
++target_count = matched + values_differ + missing_in_source
+ ```
+ 
+-## Период
++### Период и snapshots
+ 
+ ```bash
+ ./dwh-compare.sh run ... -p yesterday
++./dwh-compare.sh run ... -p today
+ ./dwh-compare.sh run ... -p 2026-10-25
+ ./dwh-compare.sh run ... -p 2026-10-01:2026-10-25
+-./dwh-compare.sh run ... -p all          # без фильтра по дате
++./dwh-compare.sh run ... -p all
+ ```
+ 
+-Без `date_column` при `-p yesterday` таблица будет `skipped`.
++Окно дат полуоткрыто: от начала первого дня до начала дня после последнего. Для `timestamptz` календарные границы берутся из `period_timezone` (по умолчанию UTC); для `date` и `timestamp` без timezone — календарные даты и локальные значения без конвертации. `date_column` требуется при периоде. Опционально `auto_date_column: true` разрешает выбрать единственного известного кандидата; неоднозначность — ошибка. Без даты таблица имеет статус `skipped`. `-p all` снимает только фильтр периода, но сохраняет `where`.
++
++Каждый endpoint использует отдельный read-only `REPEATABLE READ` snapshot на весь запуск. Savepoint на таблицу изолирует SQL-ошибки, не меняя snapshot других таблиц. Метаданные snapshots включены в отчёт. **Это не общий атомарный снимок двух БД**: необходимо сравнивать одинаковый ETL batch, завершённый бизнес-период или остановить запись на время фиксации снимков. Длительные транзакции удерживают MVCC snapshot. Если соединение потеряно, корректно продолжать в прежнем snapshot невозможно.
++
++### Итоговые статусы и коды возврата
++
++| Статус | Exit code | Значение |
++|---|---:|---|
++| PASS | 0 | Все выбранные таблицы проверены, расхождений нет |
++| FAIL | 1 | Обнаружены расхождения или неуникальный ключ |
++| ERROR | 2 | Ошибка конфигурации/SQL/соединения или выполнения |
++| INCOMPLETE | 3 | Есть пропущенные проверки или нет результатов |
+ 
+-## Прочее
++Приоритет итогового статуса: ERROR → INCOMPLETE → FAIL → PASS. `--no-fail-on-diff` меняет только код FAIL на 0, не статус отчёта и не коды ERROR/INCOMPLETE. Пустая CLI-выборка считается ошибкой конфигурации (код 2). В JSON summary сохраняются статус, покрытие, схема, ключи, счётчики и статистика полей без примеров строк. Отчёты могут содержать бизнес-данные — храните их с соответствующими правами.
++
++## Тесты
+ 
+ ```bash
+-./dwh-compare.sh list-tables -r config/registry.yaml
++.venv/bin/python -m pip install pytest
++.venv/bin/python -m pytest -q -m 'not integration'
++
++docker compose -f compose.test.yaml up -d --wait
++export DWH_COMPARE_TEST_SOURCE_DSN='host=127.0.0.1 port=55432 dbname=dwh_source user=compare password=compare_test'
++export DWH_COMPARE_TEST_TARGET_DSN='host=127.0.0.1 port=55433 dbname=dwh_target user=compare password=compare_test'
++.venv/bin/python -m pytest -q
++# После тестов
++docker compose -f compose.test.yaml down -v
+ ```
+ 
+-Exit code `1` при расхождениях/ошибках (`--no-fail-on-diff` отключает).
++Интеграционные тесты создают и удаляют собственные временные схемы. Используйте только выделенные тестовые БД. Без двух DSN интеграционные тесты пропускаются. GitHub Actions запускает их на PostgreSQL 16.
++
++## Миграция с 0.1
++
++- Укажите `date_column` или `auto_date_column: true` для проверок за период.
++- Пересмотрите `keys` и глобальный ignore: составной PK больше не сокращается, явные исключённые ключи недопустимы.
++- Из дефолтного ignore и примера конфигурации удалены `source_id`, `deleted_at` как потенциально значимые бизнес-поля. Уже созданный `config/config.yaml` не перезаписывается — исправьте его вручную.
++- Неизвестные YAML-параметры теперь отклоняются. Структурные изменения не игнорируются. При необработанных проверках нет ложного успешного exit code.
++- Формат отчёта расширен; непроверенные счётчики представлены `null`, `column_diff_counts` доступен для `unique_key`.
++
++## Границы 0.2
++
++Индексы key+hash обеих сторон пока хранятся в памяти Python. При большом количестве изменений дополнительно читаются payload изменённых строк для полной статистики. Нет числовых допусков, произвольных SQL datasets, агрегатных сравнений или bucket/partition drill-down. Эти задачи отделены от исправления корректности базового сравнения.
+diff --git a/compose.test.yaml b/compose.test.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a54e7481ded51ed23df9bc6cae524a89ef3cb67d
+--- /dev/null
++++ b/compose.test.yaml
+@@ -0,0 +1,28 @@
++# Disposable local integration databases. Do not use production endpoints.
++services:
++  source:
++    image: postgres:16
++    environment:
++      POSTGRES_USER: compare
++      POSTGRES_PASSWORD: compare_test
++      POSTGRES_DB: dwh_source
++    ports:
++      - '127.0.0.1:55432:5432'
++    healthcheck:
++      test: ['CMD-SHELL', 'pg_isready -U compare -d dwh_source']
++      interval: 2s
++      timeout: 5s
++      retries: 30
++  target:
++    image: postgres:16
++    environment:
++      POSTGRES_USER: compare
++      POSTGRES_PASSWORD: compare_test
++      POSTGRES_DB: dwh_target
++    ports:
++      - '127.0.0.1:55433:5432'
++    healthcheck:
++      test: ['CMD-SHELL', 'pg_isready -U compare -d dwh_target']
++      interval: 2s
++      timeout: 5s
++      retries: 30
+diff --git a/config/config.example.yaml b/config/config.example.yaml
+index a02a353130d92da1e376dd54700b927802612a41..6a682eea82030bc19c8b6f961ac628dc7072d32a 100644
+--- a/config/config.example.yaml
++++ b/config/config.example.yaml
+@@ -17,11 +17,9 @@ target_database: ${DWH_TARGET_DB:-dwh_test}
+ ignore_columns:
+   - id
+   - rid          # surrogate PK — ignored for matching & MD5
+-  - source_id
+   - created_at
+   - modified_at
+   - updated_at
+-  - deleted_at
+   - created_by
+   - modified_by
+   - updated_by
+@@ -32,8 +30,13 @@ ignore_columns:
+   - _updated_at
+ 
+ 
+-# Differing key samples kept in the report
++# Sample limit per difference category (not a limit on counts)
+ sample_limit: 20
+ 
+ # Rows per round-trip from each server-side cursor
+ fetch_size: 10000
++
++# Calendar boundaries for date/timestamptz filters; hashing always uses UTC.
++period_timezone: UTC
++# Bound each SQL statement; 0 disables the timeout.
++statement_timeout_ms: 300000
+diff --git a/config/registry.example.yaml b/config/registry.example.yaml
+index 1b9e2562d0491121b8e7ec2b4981cbee5659a1fa..3982c9e314cbb269a30761bc88482497ac153010 100644
+--- a/config/registry.example.yaml
++++ b/config/registry.example.yaml
+@@ -2,7 +2,7 @@
+ # Поля не перечисляются: в MD5 всё, кроме ignore (config.yaml).
+ #
+ # keys — бизнес-ключ матчинга (не PK). Если PK = rid/id и он в ignore,
+-# без keys будет MD5-only (наборы хешей, без diff по полям одной строки).
++# без keys будет multiset (с учётом кратности строк).
+ 
+ tables:
+   - schema: mart
+@@ -11,6 +11,8 @@ tables:
+     keys:
+       - order_nk
+     date_column: created_at
++    # mode: unique_key
++    # include_columns: [id]  # вернуть поле из глобального ignore
+     # ignore_columns:
+     #   - ingest_ts
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+index bf8fc05cff0b1a2e6d197ab1e913878c0c2f5ba7..1eb4416513310791cdb310b64f06499cb5b869ff 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -3,10 +3,12 @@
+ 
+ [project]
+ name = "dwh-compare"
+-version = "0.1.0"
++version = "0.2.0"
+ description = "Compare data between two PostgreSQL DWH instances"
+ requires-python = ">=3.12"
+ 
+ [tool.pytest.ini_options]
+ testpaths = ["tests"]
+ pythonpath = ["src"]
++
++markers = ["integration: requires two PostgreSQL test databases"]
+diff --git a/src/dwh_compare/__init__.py b/src/dwh_compare/__init__.py
+index 6175307d199df7145597e31cd013088be5ba0ba6..9a54a3123d793ce4416141fb637064803799848c 100644
+--- a/src/dwh_compare/__init__.py
++++ b/src/dwh_compare/__init__.py
+@@ -1,3 +1,3 @@
+ """dwh-compare: compare data between two PostgreSQL DWH instances."""
+ 
+-__version__ = "0.1.0"
++__version__ = "0.2.0"
+diff --git a/src/dwh_compare/cli.py b/src/dwh_compare/cli.py
+index 19fc58e174a1474552baed8d0b0704bee7ad171b..86eb8511ce9c3e2f44a2e0f4ecde9f42a7ee0790 100644
+--- a/src/dwh_compare/cli.py
++++ b/src/dwh_compare/cli.py
+@@ -4,9 +4,12 @@ from __future__ import annotations
+ 
+ import logging
+ import sys
++from datetime import datetime
++from zoneinfo import ZoneInfo
+ 
+ import click
+ 
++from dwh_compare import __version__
+ from dwh_compare.comparator import run_comparison
+ from dwh_compare.config import load_config, load_registry
+ from dwh_compare.db import connect
+@@ -24,7 +27,7 @@ def _setup_logging(verbose: bool) -> None:
+ 
+ 
+ @click.group()
+-@click.version_option(version="0.1.0", prog_name="dwh-compare")
++@click.version_option(version=__version__, prog_name="dwh-compare")
+ def main() -> None:
+     """Compare data between two PostgreSQL DWH instances."""
+ 
+@@ -70,30 +73,30 @@ def run_cmd(
+ ) -> None:
+     """Compare registered tables (MD5 of all columns except ignore list)."""
+     _setup_logging(verbose)
+-    config = load_config(config_path)
+-    registry = load_registry(registry_path)
+-
+-    selected = registry.enabled_tables(
+-        only=list(tables) or None,
+-        schemas=list(schemas) or None,
+-    )
++    try:
++        config = load_config(config_path)
++        registry = load_registry(registry_path)
++        selected = registry.enabled_tables(only=list(tables) or None, schemas=list(schemas) or None)
++        period_obj = None if period.strip().lower() == "all" else Period.parse(
++            period, today=datetime.now(ZoneInfo(config.period_timezone)).date()
++        )
++    except (ValueError, OSError) as exc:
++        click.echo(f"Configuration error: {exc}", err=True)
++        sys.exit(2)
+     if not selected:
+         click.echo("No enabled tables matched the selection.", err=True)
+         sys.exit(2)
+ 
+-    period_obj: Period | None
+-    if period.strip().lower() == "all":
+-        period_obj = None
+-    else:
+-        period_obj = Period.parse(period)
+-
+-    with (
+-        connect(config.source_db) as source_conn,
+-        connect(config.target_db) as target_conn,
+-    ):
+-        report = run_comparison(
+-            source_conn, target_conn, selected, config, period_obj
+-        )
++    try:
++        with (
++            connect(config.source_db, config.statement_timeout_ms) as source_conn,
++            connect(config.target_db, config.statement_timeout_ms) as target_conn,
++        ):
++            report = run_comparison(source_conn, target_conn, selected, config, period_obj)
++    except Exception as exc:
++        logging.getLogger(__name__).exception("Comparison run failed")
++        click.echo(f"Comparison error: {exc}", err=True)
++        sys.exit(2)
+ 
+     print_report(report)
+     if json_out:
+@@ -103,8 +106,7 @@ def run_cmd(
+         write_json_summary(report, json_summary)
+         click.echo(f"JSON summary: {json_summary}")
+ 
+-    if fail_on_diff and not report.ok:
+-        sys.exit(1)
++    sys.exit(report.exit_code(fail_on_diff))
+ 
+ 
+ @main.command("list-tables")
+@@ -118,13 +120,17 @@ def run_cmd(
+ @click.option("--all", "show_all", is_flag=True)
+ def list_tables_cmd(registry_path: str, show_all: bool) -> None:
+     """Show tables from the registry."""
+-    registry = load_registry(registry_path)
++    try:
++        registry = load_registry(registry_path)
++    except (ValueError, OSError) as exc:
++        click.echo(f"Configuration error: {exc}", err=True)
++        sys.exit(2)
+     for t in registry.tables:
+         if not show_all and not t.enabled:
+             continue
+         flag = "on " if t.enabled else "off"
+-        date_col = t.date_column or "(auto)"
+-        click.echo(f"[{flag}] {t.full_name:40} date={date_col}")
++        date_col = t.date_column or ("(auto)" if t.auto_date_column else "(unset)")
++        click.echo(f"[{flag}] {t.full_name:40} date={date_col} mode={t.mode}")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/dwh_compare/comparator.py b/src/dwh_compare/comparator.py
+index fcd491fdb0de5b9b426758f16237f9191a782fee..644885d22237057ac705c7a83ac40dfc991be7d0 100644
+--- a/src/dwh_compare/comparator.py
++++ b/src/dwh_compare/comparator.py
+@@ -1,366 +1,114 @@
+-"""Compare by natural key + MD5; ignored PK (rid/id) ⇒ MD5-only mode."""
+-
++"""Compare registered tables in consistent per-database snapshots."""
+ from __future__ import annotations
+ 
+ import logging
+ from collections import Counter
++from contextlib import ExitStack
+ from datetime import datetime, timezone
++from time import monotonic
+ from typing import Sequence
+ 
+ from psycopg2.extensions import connection as PgConnection
+ 
+ from dwh_compare.db import (
+-    fetch_example_by_md5,
+-    fetch_payload_by_keys,
+-    list_column_types,
+-    list_primary_key,
+-    load_key_md5_map,
+-    load_md5_list,
+-    pick_date_column,
+-    resolve_key_and_payload,
+-    stringify,
+-)
+-from dwh_compare.models import (
+-    AppConfig,
+-    ColumnDiff,
+-    Period,
+-    RowDiff,
+-    RunReport,
+-    TableEntry,
+-    TableResult,
++    fetch_payloads, list_column_specs, list_primary_key, load_index, snapshot_info,
++    table_savepoint, validate_types,
+ )
++from dwh_compare.diff import compare_indexes, pick_date_column, resolve_key_and_payload, row_diff
++from dwh_compare.diff import schema_diffs
++from dwh_compare.models import AppConfig, Period, RunReport, TableEntry, TableResult
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def compare_table(
+-    source_conn: PgConnection,
+-    target_conn: PgConnection,
+-    entry: TableEntry,
+-    config: AppConfig,
+-    period: Period | None,
+-) -> TableResult:
++def compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
++                  config: AppConfig, period: Period | None) -> TableResult:
++    result = TableResult(table=entry.display_name, status="error", where=entry.where)
++    started = monotonic()
+     try:
+-        src_types = list_column_types(source_conn, entry)
+-        tgt_types = list_column_types(target_conn, entry)
+-        src_cols = list(src_types.keys())
+-        tgt_cols = list(tgt_types.keys())
+-        if not src_cols:
+-            return TableResult(
+-                table=entry.display_name,
+-                status="error",
+-                error=f"Table not found on source: {entry.full_name}",
+-            )
+-        if not tgt_cols:
+-            return TableResult(
+-                table=entry.display_name,
+-                status="error",
+-                error=f"Table not found on target: {entry.full_name}",
+-            )
+-
+-        common = [c for c in src_cols if c.lower() in {x.lower() for x in tgt_cols}]
+-        # Prefer source type names for hashing (same logical types assumed)
+-        col_types = {c: src_types[c] for c in common}
+-
+-        if entry.keys:
+-            raw_keys = entry.keys
+-        else:
+-            raw_keys = list_primary_key(source_conn, entry)
+-
+-        key_cols, payload = resolve_key_and_payload(
+-            common, entry, config.ignore_columns, raw_keys or []
+-        )
+-        date_col = pick_date_column(entry, common)
+-
+-        if period is not None and not date_col:
+-            return TableResult(
+-                table=entry.display_name,
+-                status="skipped",
+-                error="No date column (set date_column or use -p all)",
+-                compared_columns=payload,
+-            )
+-
+-        # PK fully in ignore (e.g. rid) → compare multisets of MD5 only
+-        if not key_cols:
+-            logger.info(
+-                "Comparing %s (MD5-only, PK ignored; %d payload cols, date=%s)",
+-                entry.full_name,
+-                len(payload),
+-                date_col,
+-            )
+-            return compare_md5_only(
+-                source_conn,
+-                target_conn,
+-                entry,
+-                payload,
+-                period,
+-                date_col,
+-                config,
+-                col_types,
+-            )
+-
+-        logger.info(
+-            "Comparing %s (keys=%s, %d payload cols → MD5, date=%s)",
+-            entry.full_name,
+-            ",".join(key_cols),
+-            len(payload),
+-            date_col,
+-        )
+-
+-        source_map = load_key_md5_map(
+-            source_conn,
+-            entry,
+-            key_cols,
+-            payload,
+-            period,
+-            date_col,
+-            config.fetch_size,
+-            col_types,
+-        )
+-        target_map = load_key_md5_map(
+-            target_conn,
+-            entry,
+-            key_cols,
+-            payload,
+-            period,
+-            date_col,
+-            config.fetch_size,
+-            col_types,
+-        )
+-
+-        result, differ_keys = diff_md5_maps(
+-            source_map,
+-            target_map,
+-            key_cols,
+-            payload,
+-            entry.display_name,
+-            date_col,
+-            config.sample_limit,
+-        )
+-
+-        if differ_keys:
+-            result.samples.extend(
+-                field_diffs_for_keys(
+-                    source_conn,
+-                    target_conn,
+-                    entry,
+-                    key_cols,
+-                    payload,
+-                    differ_keys,
+-                )
+-            )
+-
+-        return result
+-    except Exception as exc:  # noqa: BLE001
++        with ExitStack() as stack:
++            stack.enter_context(table_savepoint(source_conn))
++            stack.enter_context(table_savepoint(target_conn))
++            _compare_table(source_conn, target_conn, entry, config, period, result)
++    except Exception as exc:
+         logger.exception("Failed comparing %s", entry.full_name)
+-        return TableResult(
+-            table=entry.display_name,
+-            status="error",
+-            error=str(exc),
+-        )
+-
+-
+-def compare_md5_only(
+-    source_conn: PgConnection,
+-    target_conn: PgConnection,
+-    entry: TableEntry,
+-    payload: Sequence[str],
+-    period: Period | None,
+-    date_col: str | None,
+-    config: AppConfig,
+-    column_types: dict[str, str] | None = None,
+-) -> TableResult:
+-    """No usable key (PK ignored) — compare multisets of row MD5."""
+-    src = Counter(
+-        load_md5_list(
+-            source_conn,
+-            entry,
+-            payload,
+-            period,
+-            date_col,
+-            config.fetch_size,
+-            column_types,
+-        )
+-    )
+-    tgt = Counter(
+-        load_md5_list(
+-            target_conn,
+-            entry,
+-            payload,
+-            period,
+-            date_col,
+-            config.fetch_size,
+-            column_types,
+-        )
+-    )
+-
+-    only_src = src - tgt
+-    only_tgt = tgt - src
+-    matched = sum((src & tgt).values())
+-
+-    limit = config.sample_limit if config.sample_limit is not None else 10**9
+-    samples: list[RowDiff] = []
+-
+-    # Lazy: resolve a few orphan hashes → real field values (not raw md5 in report)
+-    for md5, cnt in only_src.items():
+-        if len(samples) >= limit:
+-            break
+-        row = fetch_example_by_md5(
+-            source_conn, entry, payload, period, date_col, md5
+-        )
+-        samples.append(
+-            RowDiff(
+-                status="missing_in_target",
+-                key={"×": cnt} if cnt > 1 else {},
+-                columns=[
+-                    ColumnDiff(column=c, source=(row or {}).get(c), target=None)
+-                    for c in payload
+-                ],
+-            )
+-        )
+-    for md5, cnt in only_tgt.items():
+-        if len(samples) >= limit:
+-            break
+-        row = fetch_example_by_md5(
+-            target_conn, entry, payload, period, date_col, md5
+-        )
+-        samples.append(
+-            RowDiff(
+-                status="missing_in_source",
+-                key={"×": cnt} if cnt > 1 else {},
+-                columns=[
+-                    ColumnDiff(column=c, source=None, target=(row or {}).get(c))
+-                    for c in payload
+-                ],
+-            )
+-        )
+-
+-    miss_t = sum(only_src.values())
+-    miss_s = sum(only_tgt.values())
+-    has_diff = bool(miss_t or miss_s)
+-    return TableResult(
+-        table=entry.display_name,
+-        status="differ" if has_diff else "ok",
+-        source_count=sum(src.values()),
+-        target_count=sum(tgt.values()),
+-        matched=matched,
+-        missing_in_target=miss_t,
+-        missing_in_source=miss_s,
+-        values_differ=0,
+-        samples=samples,
+-        compared_columns=list(payload),
+-        date_column=date_col,
+-    )
+-
+-
+-def _key_dict(key: tuple, key_cols: Sequence[str]) -> dict:
+-    return {key_cols[i]: stringify(key[i]) for i in range(len(key_cols))}
+-
+-
+-def diff_md5_maps(
+-    source_map: dict[tuple, str],
+-    target_map: dict[tuple, str],
+-    key_cols: Sequence[str],
+-    payload_cols: Sequence[str],
+-    table_name: str,
+-    date_column: str | None,
+-    sample_limit: int | None,
+-) -> tuple[TableResult, list[tuple]]:
+-    limit = sample_limit if sample_limit is not None else 10**9
+-
+-    src_keys = set(source_map)
+-    tgt_keys = set(target_map)
+-    common = src_keys & tgt_keys
+-
+-    miss_tgt = sorted(src_keys - tgt_keys)
+-    miss_src = sorted(tgt_keys - src_keys)
+-
+-    matched = 0
+-    differ_all: list[tuple] = []
+-    for key in common:
+-        if source_map[key] == target_map[key]:
+-            matched += 1
+-        else:
+-            differ_all.append(key)
+-
+-    samples: list[RowDiff] = []
+-    for key in miss_tgt[:limit]:
+-        samples.append(
+-            RowDiff(status="missing_in_target", key=_key_dict(key, key_cols))
+-        )
+-    remain = max(0, limit - len(samples))
+-    for key in miss_src[:remain]:
+-        samples.append(
+-            RowDiff(status="missing_in_source", key=_key_dict(key, key_cols))
+-        )
+-    remain = max(0, limit - len(samples))
+-    differ_sample = differ_all[:remain]
+-
+-    has_diff = bool(miss_tgt or miss_src or differ_all)
+-    result = TableResult(
+-        table=table_name,
+-        status="differ" if has_diff else "ok",
+-        source_count=len(source_map),
+-        target_count=len(target_map),
+-        matched=matched,
+-        missing_in_target=len(miss_tgt),
+-        missing_in_source=len(miss_src),
+-        values_differ=len(differ_all),
+-        samples=samples,
+-        compared_columns=list(payload_cols),
+-        date_column=date_column,
+-    )
+-    return result, differ_sample
+-
+-
+-def field_diffs_for_keys(
+-    source_conn: PgConnection,
+-    target_conn: PgConnection,
+-    entry: TableEntry,
+-    key_cols: Sequence[str],
+-    payload_cols: Sequence[str],
+-    keys: Sequence[tuple],
+-) -> list[RowDiff]:
+-    if not keys:
+-        return []
+-
+-    src_rows = fetch_payload_by_keys(
+-        source_conn, entry, key_cols, payload_cols, keys
+-    )
+-    tgt_rows = fetch_payload_by_keys(
+-        target_conn, entry, key_cols, payload_cols, keys
+-    )
+-
+-    samples: list[RowDiff] = []
+-    for key in keys:
+-        src = src_rows.get(key, {})
+-        tgt = tgt_rows.get(key, {})
+-        cols = [
+-            ColumnDiff(column=c, source=src.get(c), target=tgt.get(c))
+-            for c in payload_cols
+-            if src.get(c) != tgt.get(c)
+-        ]
+-        samples.append(
+-            RowDiff(
+-                status="values_differ",
+-                key=_key_dict(key, key_cols),
+-                columns=cols,
+-            )
+-        )
+-    return samples
+-
+-
+-def run_comparison(
+-    source_conn: PgConnection,
+-    target_conn: PgConnection,
+-    tables: Sequence[TableEntry],
+-    config: AppConfig,
+-    period: Period | None,
+-) -> RunReport:
+-    report = RunReport(started_at=datetime.now(timezone.utc), period=period)
++        result.status = "error"
++        result.data_status = "not_checked"
++        result.error = str(exc)
++    finally:
++        result.duration_seconds = round(monotonic() - started, 3)
++    return result
++
++
++def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
++                   config: AppConfig, period: Period | None, result: TableResult) -> None:
++    source = list_column_specs(source_conn, entry)
++    target = list_column_specs(target_conn, entry)
++    if not source or not target:
++        raise ValueError(f"Table not found or no columns visible on {'source' if not source else 'target'}: {entry.full_name}")
++    src_pk = list_primary_key(source_conn, entry)
++    tgt_pk = list_primary_key(target_conn, entry)
++    ignored = entry.effective_ignore(config.ignore_columns)
++    result.ignored_columns = sorted(c for c in source.keys() | target.keys() if c.lower() in ignored)
++    required = list(entry.keys or [])
++    if entry.date_column:
++        required.append(entry.date_column)
++    result.schema_diffs = schema_diffs(source, target, ignored, src_pk, tgt_pk, required)
++    result.schema_status = "fail" if result.schema_diffs else "pass"
++    if result.schema_diffs:
++        result.status = "differ"
++        result.error = "Schema differs; data comparison not executed"
++        return
++
++    # A typo in an include override must not silently remove coverage.
++    missing_includes = {c.lower() for c in entry.include_columns} - {c.lower() for c in source}
++    if missing_includes:
++        raise ValueError(f"Unknown include_columns: {sorted(missing_includes)}")
++    raw_keys = [] if entry.mode == "multiset" else (entry.keys if entry.keys is not None else src_pk)
++    keys, payload = resolve_key_and_payload(list(source), entry, config.ignore_columns, raw_keys)
++    date_col = pick_date_column(entry, list(source)) if period is not None or entry.date_column else None
++    result.mode = entry.mode if entry.mode != "auto" else ("unique_key" if keys else "multiset")
++    result.key_columns = keys
++    result.compared_columns = payload
++    result.date_column = date_col
++    if period is not None and date_col is None:
++        result.status = "skipped"
++        result.error = "No explicit date column (set date_column, opt in to auto_date_column, or use -p all)"
++        return
++    if date_col and (date_col not in target or source[date_col] != target[date_col]):
++        raise ValueError(f"Incompatible date column on source/target: {date_col}")
++    validate_types(source, [*keys, *payload])
++    validate_types(target, [*keys, *payload])
++    logger.info("Comparing %s mode=%s keys=%s payload=%d date=%s", entry.full_name, result.mode,
++                keys, len(payload), date_col)
++    def args(specs):
++        return (entry, keys, payload, specs, period, date_col, config.period_timezone, config.fetch_size)
++    src = load_index(source_conn, *args(source))
++    tgt = load_index(target_conn, *args(target))
++    plan = compare_indexes(src, tgt, result, config.sample_limit)
++    if result.data_status == "invalid_key":
++        return
++    # Full per-column counts for changed unique-key rows, plus bounded examples for all categories.
++    requests = set(plan.samples) | set(plan.changed)
++    src_pairs = {r.source_pair for r in requests if r.source_pair is not None}
++    tgt_pairs = {r.target_pair for r in requests if r.target_pair is not None}
++    src_rows = fetch_payloads(source_conn, *args(source), src_pairs)
++    tgt_rows = fetch_payloads(target_conn, *args(target), tgt_pairs)
++    if result.mode == "unique_key":
++        counts = Counter({c: 0 for c in payload})
++        for request in plan.changed:
++            diff = row_diff(request, keys, payload, src_rows, tgt_rows)
++            counts.update(c.column for c in diff.columns)
++        result.column_diff_counts = dict(counts)
++    result.samples = [row_diff(request, keys, payload, src_rows, tgt_rows) for request in plan.samples]
++
++
++def run_comparison(source_conn: PgConnection, target_conn: PgConnection, tables: Sequence[TableEntry],
++                   config: AppConfig, period: Period | None) -> RunReport:
++    report = RunReport(started_at=datetime.now(timezone.utc), period=period,
++                       period_timezone=config.period_timezone,
++                       source_snapshot=snapshot_info(source_conn), target_snapshot=snapshot_info(target_conn))
+     for entry in tables:
+-        report.results.append(
+-            compare_table(source_conn, target_conn, entry, config, period)
+-        )
++        report.results.append(compare_table(source_conn, target_conn, entry, config, period))
+     report.finished_at = datetime.now(timezone.utc)
+     return report
+diff --git a/src/dwh_compare/config.py b/src/dwh_compare/config.py
+index c242c38e76782fd0de2df205bb95ca2558b8e27d..436a92da22005c38d035ca28453cd152d0473f77 100644
+--- a/src/dwh_compare/config.py
++++ b/src/dwh_compare/config.py
+@@ -23,7 +23,7 @@ def _expand_env(value: str) -> str:
+             return env
+         if default is not None:
+             return default
+-        return m.group(0)
++        raise ValueError(f"Required environment variable is not set: {name}")
+ 
+     return _ENV_PATTERN.sub(repl, value)
+ 
+@@ -39,8 +39,11 @@ def _expand_tree(obj: Any) -> Any:
+ 
+ 
+ def _load_yaml(path: Path) -> Any:
+-    with path.open(encoding="utf-8") as f:
+-        data = yaml.safe_load(f)
++    try:
++        with path.open(encoding="utf-8") as f:
++            data = yaml.safe_load(f)
++    except yaml.YAMLError as exc:
++        raise ValueError(f"Invalid YAML in {path}") from exc
+     return _expand_tree(data)
+ 
+ 
+diff --git a/src/dwh_compare/db.py b/src/dwh_compare/db.py
+index 0fa592d03b0b2ebc2444eb757ec3a9eef170f8e4..d11b205c2cdd41309e554ac65f7d4ba17cb28aa4 100644
+--- a/src/dwh_compare/db.py
++++ b/src/dwh_compare/db.py
+@@ -1,375 +1,234 @@
+-"""PostgreSQL helpers — key+MD5 map (no ORDER BY); lazy row fetch for diffs."""
+-
++"""PostgreSQL read-only snapshots and canonical key/payload fingerprints."""
+ from __future__ import annotations
+ 
++import json
+ from contextlib import contextmanager
+ from typing import Any, Iterator, Sequence
++from uuid import uuid4
++from zoneinfo import ZoneInfo
+ 
+ import psycopg2
+ import psycopg2.extras
+ import psycopg2.sql as sql
+ from psycopg2.extensions import connection as PgConnection
+ 
+-from dwh_compare.models import (
+-    DEFAULT_DATE_CANDIDATES,
+-    DatabaseConfig,
+-    Period,
+-    TableEntry,
+-)
+-
+-_NULL_SENTINEL = sql.SQL("'\\x00'")
+-_SEP = sql.SQL("'\\x1f'")
++from dwh_compare.diff import ColumnSpec, Pair, Index, build_index
++from dwh_compare.models import DatabaseConfig, Period, TableEntry
+ 
+ 
+ @contextmanager
+-def connect(cfg: DatabaseConfig) -> Iterator[PgConnection]:
+-    conn = psycopg2.connect(cfg.dsn())
++def connect(cfg: DatabaseConfig, statement_timeout_ms: int = 300_000) -> Iterator[PgConnection]:
++    conn = psycopg2.connect(**cfg.connection_kwargs())
+     try:
+-        conn.set_session(readonly=True, autocommit=False)
++        conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+         with conn.cursor() as cur:
+-            cur.execute("SET statement_timeout = 0")
++            # Canonical output must not depend on the server/session defaults.
++            for setting, value in (
++                ("TimeZone", "UTC"), ("DateStyle", "ISO, YMD"),
++                ("IntervalStyle", "postgres"), ("extra_float_digits", "3"),
++                ("bytea_output", "hex"), ("standard_conforming_strings", "on"),
++                ("statement_timeout", str(statement_timeout_ms)),
++                ("row_security", "off"),
++            ):
++                cur.execute("SELECT pg_catalog.set_config(%s, %s, true)", (setting, value))
+         yield conn
+     finally:
+         conn.close()
+ 
+ 
+-def table_ident(entry: TableEntry) -> sql.Composed:
+-    return sql.SQL("{}.{}").format(
+-        sql.Identifier(entry.schema_name),
+-        sql.Identifier(entry.table),
+-    )
++def snapshot_info(conn: PgConnection) -> dict[str, str]:
++    with conn.cursor() as cur:
++        cur.execute("SELECT pg_catalog.txid_current_snapshot()::text, "
++                    "pg_catalog.transaction_timestamp()::text, pg_catalog.current_database(), "
++                    "pg_catalog.current_setting('server_version')")
++        snapshot, timestamp, database, version = cur.fetchone()
++        return {"snapshot": snapshot, "transaction_time": timestamp, "database": database,
++                "server_version": version}
+ 
+ 
+-_NUMERIC_TYPES = frozenset(
+-    {
+-        "numeric",
+-        "decimal",
+-        "real",
+-        "double precision",
+-        "float4",
+-        "float8",
+-    }
+-)
++@contextmanager
++def table_savepoint(conn: PgConnection) -> Iterator[None]:
++    """A failed statement must not poison the transaction/snapshot for later tables."""
++    with conn.cursor() as cur:
++        cur.execute("SAVEPOINT dwh_compare_table")
++    try:
++        yield
++    except BaseException:
++        with conn.cursor() as cur:
++            cur.execute("ROLLBACK TO SAVEPOINT dwh_compare_table")
++            cur.execute("RELEASE SAVEPOINT dwh_compare_table")
++        raise
++    else:
++        with conn.cursor() as cur:
++            cur.execute("RELEASE SAVEPOINT dwh_compare_table")
+ 
+ 
+-def list_columns(conn: PgConnection, entry: TableEntry) -> list[str]:
+-    return list(list_column_types(conn, entry).keys())
++def table_ident(entry: TableEntry) -> sql.Composed:
++    return sql.SQL("{}.{}").format(sql.Identifier(entry.schema_name), sql.Identifier(entry.table))
+ 
+ 
+-def list_column_types(conn: PgConnection, entry: TableEntry) -> dict[str, str]:
+-    """column_name → information_schema.data_type (lowercase)."""
++def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, ColumnSpec]:
+     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+-        cur.execute(
+-            """
+-            SELECT column_name, data_type
+-            FROM information_schema.columns
+-            WHERE table_schema = %s AND table_name = %s
+-            ORDER BY ordinal_position
+-            """,
+-            (entry.schema_name, entry.table),
+-        )
+-        return {r["column_name"]: (r["data_type"] or "").lower() for r in cur.fetchall()}
++        cur.execute("""
++            SELECT i.column_name, i.data_type, i.udt_schema, i.udt_name,
++                   pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
++                   (i.is_nullable = 'YES') AS nullable,
++                   i.domain_schema, i.domain_name, i.collation_schema, i.collation_name
++            FROM information_schema.columns i
++            JOIN pg_catalog.pg_namespace n ON n.nspname = i.table_schema
++            JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = i.table_name
++            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = i.column_name
++            WHERE i.table_schema = %s AND i.table_name = %s
++              AND a.attnum > 0 AND NOT a.attisdropped
++            ORDER BY i.ordinal_position
++            """, (entry.schema_name, entry.table))
++        result = {r["column_name"]: ColumnSpec(**{k: v for k, v in r.items() if k != "column_name"})
++                  for r in cur.fetchall()}
++        # information_schema can hide individual columns if the account lacks privileges.
++        cur.execute("""
++            SELECT a.attname FROM pg_catalog.pg_attribute a
++            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
++            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
++            WHERE n.nspname = %s AND c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
++            """, (entry.schema_name, entry.table))
++        physical = {r["attname"] for r in cur.fetchall()}
++        if physical != set(result):
++            raise ValueError(f"Insufficient column visibility for {entry.full_name}: "
++                             f"{sorted(physical - set(result))}")
++        return result
+ 
+ 
+ def list_primary_key(conn: PgConnection, entry: TableEntry) -> list[str]:
+-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+-        cur.execute(
+-            """
+-            SELECT a.attname AS column_name
+-            FROM pg_index i
+-            JOIN pg_attribute a
+-              ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+-            JOIN pg_class c ON c.oid = i.indrelid
+-            JOIN pg_namespace n ON n.oid = c.relnamespace
+-            WHERE i.indisprimary
+-              AND n.nspname = %s
+-              AND c.relname = %s
+-            ORDER BY array_position(i.indkey, a.attnum)
+-            """,
+-            (entry.schema_name, entry.table),
+-        )
+-        return [r["column_name"] for r in cur.fetchall()]
+-
+-
+-def resolve_key_and_payload(
+-    all_columns: Sequence[str],
+-    entry: TableEntry,
+-    global_ignore: list[str],
+-    key_columns: Sequence[str],
+-) -> tuple[list[str], list[str]]:
+-    """
+-    Keys used for pairing — PK/registry keys EXCEPT those in ignore
+-    (surrogate rid/id in ignore ⇒ not used for matching).
+-
+-    Payload — all non-ignored columns (for MD5 / field diffs).
+-    If no keys left, caller should use MD5-only multiset compare.
+-    """
+-    ignore = entry.effective_ignore(global_ignore)
+-    cols_lower = {c.lower(): c for c in all_columns}
+-
+-    for k in key_columns:
+-        if k.lower() not in cols_lower:
+-            raise ValueError(f"key column '{k}' not found in {entry.full_name}")
+-
+-    # Drop technical/surrogate keys that user put into ignore
+-    key_cols = [
+-        cols_lower[k.lower()]
+-        for k in key_columns
+-        if k.lower() not in ignore
+-    ]
+-    key_lower = {k.lower() for k in key_cols}
+-    payload = [
+-        c
+-        for c in all_columns
+-        if c.lower() not in ignore and c.lower() not in key_lower
+-    ]
+-    return key_cols, payload
+-
+-
+-def load_md5_list(
+-    conn: PgConnection,
+-    entry: TableEntry,
+-    payload_columns: Sequence[str],
+-    period: Period | None,
+-    date_column: str | None,
+-    fetch_size: int,
+-    column_types: dict[str, str] | None = None,
+-) -> list[str]:
+-    """Stream row MD5s (no key) — for when PK is fully ignored."""
+-    where_sql, params = build_where(entry, period, date_column)
+-    query = sql.SQL("SELECT {} AS row_md5 FROM {}{}").format(
+-        _md5_expr(payload_columns, column_types),
+-        table_ident(entry),
+-        where_sql,
+-    )
+-    result: list[str] = []
+-    cur = conn.cursor(
+-        name=f"cmp_{entry.schema_name}_{entry.table}",
+-        cursor_factory=psycopg2.extras.RealDictCursor,
+-    )
+-    try:
+-        cur.itersize = fetch_size
+-        cur.execute(query, params)
+-        while True:
+-            rows = cur.fetchmany(fetch_size)
+-            if not rows:
+-                break
+-            for row in rows:
+-                result.append(row["row_md5"])
+-    finally:
+-        cur.close()
+-    return result
+-
+-
+-
+-def pick_date_column(entry: TableEntry, columns: Sequence[str]) -> str | None:
+-    if entry.date_column:
+-        return entry.date_column
+-    lower = {c.lower(): c for c in columns}
+-    for name in DEFAULT_DATE_CANDIDATES:
+-        if name in lower:
+-            return lower[name]
+-    return None
+-
+-
+-def build_where(
+-    entry: TableEntry,
+-    period: Period | None,
+-    date_column: str | None,
+-) -> tuple[sql.Composed, list[Any]]:
+-    parts: list[sql.Composed] = []
++    with conn.cursor() as cur:
++        cur.execute("""
++            SELECT a.attname
++            FROM pg_catalog.pg_index i
++            JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
++            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
++            CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
++            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
++            WHERE i.indisprimary AND n.nspname = %s AND c.relname = %s
++              AND k.ord <= i.indnkeyatts
++            ORDER BY k.ord
++            """, (entry.schema_name, entry.table))
++        return [r[0] for r in cur.fetchall()]
++
++
++# Fail closed for extension/custom types with potentially non-injective output functions.
++# Standard scalar types below have a stable lossless textual representation under our settings.
++_SUPPORTED = frozenset({
++    "bool", "int2", "int4", "int8", "numeric", "float4", "float8", "text", "varchar", "bpchar",
++    "date", "timestamp", "timestamptz", "time", "timetz", "interval", "uuid", "bytea",
++    "json", "jsonb", "inet", "cidr", "macaddr", "macaddr8", "bit", "varbit", "oid", "name",
++})
++
++
++def validate_types(specs: dict[str, ColumnSpec], columns: Sequence[str]) -> None:
++    for col in columns:
++        spec = specs[col]
++        # Arrays of supported base types use exact PostgreSQL array text, including bounds.
++        base = spec.udt_name.removeprefix("_") if spec.data_type == "ARRAY" else spec.udt_name
++        if spec.udt_schema != "pg_catalog" or base not in _SUPPORTED:
++            raise ValueError(f"Unsupported type for {col}: {spec.formatted_type}; explicitly ignore "
++                             "it or add a tested canonicalization policy")
++
++
++def build_where(entry: TableEntry, period: Period | None, date_column: str | None,
++                specs: dict[str, ColumnSpec], period_timezone: str) -> tuple[sql.Composable, list[Any]]:
++    parts: list[sql.Composable] = []
+     params: list[Any] = []
+-
+     if entry.where:
+-        parts.append(sql.SQL("({})").format(sql.SQL(entry.where)))
+-
++        # This is trusted, developer-authored SQL, not a user-supplied value.
++        parts.append(sql.SQL("({})").format(sql.SQL(entry.where.replace("%", "%%"))))
+     if period is not None:
+         if not date_column:
+-            raise ValueError(
+-                f"Period filter requested but no date column for {entry.full_name}"
+-            )
+-        start_dt, end_dt = period.as_datetimes()
+-        parts.append(
+-            sql.SQL("{} >= %s AND {} < %s").format(
+-                sql.Identifier(date_column),
+-                sql.Identifier(date_column),
+-            )
+-        )
+-        params.extend([start_dt, end_dt])
+-
++            raise ValueError("Period filter requires date_column")
++        data_type = specs[date_column].data_type
++        if data_type not in {"date", "timestamp without time zone", "timestamp with time zone"}:
++            raise ValueError(f"Invalid period column {date_column}: {data_type}")
++        start, end = period.as_datetimes(ZoneInfo(period_timezone) if data_type == "timestamp with time zone" else None)
++        if data_type == "date":
++            start, end = start.date(), end.date()
++        ident = sql.Identifier(date_column)
++        parts.append(sql.SQL("{} >= %s AND {} < %s").format(ident, ident))
++        params.extend([start, end])
+     if not parts:
+         return sql.SQL(""), []
+-
+     return sql.SQL(" WHERE ") + sql.SQL(" AND ").join(parts), params
+ 
+ 
+-def _col_text_expr(col: str, data_type: str | None) -> sql.Composed:
+-    """
+-    Stable text for hashing/compare.
+-
+-    Numerics: strip trailing zeros so 123.0 == 123.000 (scale noise in ::text).
+-    """
++def _col_text_expr(col: str, spec: ColumnSpec) -> sql.Composable:
+     ident = sql.Identifier(col)
+-    if (data_type or "").lower() in _NUMERIC_TYPES:
+-        # NULL → sentinel; '123.000' → '123'; '0.0' → '0'
+-        return sql.SQL(
+-            "CASE WHEN {c} IS NULL THEN {null} "
+-            "ELSE COALESCE(NULLIF(RTRIM(RTRIM(({c})::text, '0'), '.'), ''), '0') END"
+-        ).format(c=ident, null=_NULL_SENTINEL)
+-    return sql.SQL("COALESCE({c}::text, {null})").format(c=ident, null=_NULL_SENTINEL)
+-
+-
+-def _md5_expr(
+-    payload_columns: Sequence[str],
+-    column_types: dict[str, str] | None = None,
+-) -> sql.Composed:
+-    if not payload_columns:
+-        return sql.SQL("md5('')")
+-
+-    types = column_types or {}
+-    pieces: list[sql.Composable] = []
+-    for i, col in enumerate(payload_columns):
+-        if i:
+-            pieces.append(_SEP)
+-        pieces.append(_col_text_expr(col, types.get(col)))
+-    return sql.SQL("md5({})").format(sql.SQL(" || ").join(pieces))
+-
+-
+-def _normalize_numeric_str(as_str: str) -> str:
+-    if "." in as_str:
+-        as_str = as_str.rstrip("0").rstrip(".")
+-    return as_str or "0"
+-
+-
+-def stringify(value: Any) -> Any:
+-    if value is None:
+-        return None
+-    if hasattr(value, "isoformat"):
+-        return value.isoformat()
+-    type_name = type(value).__name__
+-    if type_name == "Decimal":
+-        return _normalize_numeric_str(format(value, "f"))
+-    if isinstance(value, float):
+-        # Avoid float repr noise; align with numeric-ish compare
+-        return _normalize_numeric_str(format(value, "f"))
+-    if isinstance(value, (bytes, memoryview)):
+-        return bytes(value).hex()
+-    return value
+-
+-
+-def load_key_md5_map(
+-    conn: PgConnection,
+-    entry: TableEntry,
+-    key_columns: Sequence[str],
+-    payload_columns: Sequence[str],
+-    period: Period | None,
+-    date_column: str | None,
+-    fetch_size: int,
+-    column_types: dict[str, str] | None = None,
+-) -> dict[tuple[Any, ...], str]:
+-    """
+-    Stream key + md5 into a dict. No ORDER BY (avoids heavy sort on PG).
+-
+-    Only PK columns + one hash leave the server — not full row payloads.
+-    """
+-    where_sql, params = build_where(entry, period, date_column)
+-    key_sql = sql.SQL(", ").join(sql.Identifier(c) for c in key_columns)
+-    query = sql.SQL("SELECT {}, {} AS row_md5 FROM {}{}").format(
+-        key_sql,
+-        _md5_expr(payload_columns, column_types),
+-        table_ident(entry),
+-        where_sql,
+-    )
+-
+-    result: dict[tuple[Any, ...], str] = {}
+-    cur = conn.cursor(
+-        name=f"cmp_{entry.schema_name}_{entry.table}",
+-        cursor_factory=psycopg2.extras.RealDictCursor,
+-    )
+-    try:
++    if spec.data_type == "numeric":
++        # Strip zeros ONLY from a fractional part. NULL remains a real SQL NULL.
++        return sql.SQL("CASE WHEN strpos({c}::text, '.') > 0 THEN "
++                       "rtrim(rtrim({c}::text, '0'), '.') ELSE {c}::text END").format(c=ident)
++    if spec.data_type in {"real", "double precision"}:
++        return sql.SQL("CASE WHEN {c} = 0 THEN '0' ELSE {c}::text END").format(c=ident)
++    return sql.SQL("{}::text").format(ident)
++
++
++def _canonical_array(columns: Sequence[str], specs: dict[str, ColumnSpec]) -> sql.Composable:
++    # JSON array of text or true null; no separator/sentinel ambiguity, no argument-count limit.
++    expressions = sql.SQL(", ").join(_col_text_expr(c, specs[c]) for c in columns)
++    return sql.SQL("pg_catalog.to_json(ARRAY[{}]::text[])::text").format(expressions)
++
++
++def _fingerprint_query(entry: TableEntry, keys: Sequence[str], payload: Sequence[str],
++                       specs: dict[str, ColumnSpec], period: Period | None, date_column: str | None,
++                       period_timezone: str) -> tuple[sql.Composable, list[Any]]:
++    where, params = build_where(entry, period, date_column, specs, period_timezone)
++    inner = sql.SQL("SELECT {} AS key_text, {} AS payload_text FROM {}{}").format(
++        _canonical_array(keys, specs), _canonical_array(payload, specs), table_ident(entry), where)
++    # Hash UTF-8 bytes explicitly, independently of database encoding.
++    query = sql.SQL("SELECT key_text, pg_catalog.md5(pg_catalog.convert_to(payload_text, 'UTF8')) "
++                    "AS row_md5, payload_text FROM ({}) AS canonical").format(inner)
++    return query, params
++
++
++def _stream(conn: PgConnection, query: sql.Composable, params: Sequence[Any],
++            fetch_size: int) -> Iterator[tuple]:
++    with conn.cursor(name=f"cmp_{uuid4().hex}") as cur:
+         cur.itersize = fetch_size
+         cur.execute(query, params)
+-        while True:
+-            rows = cur.fetchmany(fetch_size)
+-            if not rows:
+-                break
+-            for row in rows:
+-                key = tuple(row[c] for c in key_columns)
+-                result[key] = row["row_md5"]
+-    finally:
+-        cur.close()
+-    return result
++        while batch := cur.fetchmany(fetch_size):
++            yield from batch
+ 
+ 
+-def fetch_payload_by_keys(
+-    conn: PgConnection,
+-    entry: TableEntry,
+-    key_columns: Sequence[str],
+-    payload_columns: Sequence[str],
+-    keys: Sequence[tuple[Any, ...]],
+-) -> dict[tuple[Any, ...], dict[str, Any]]:
+-    """Lazy: load payload only for a few PK samples (MD5 mismatches)."""
+-    if not keys:
+-        return {}
++def load_index(conn: PgConnection, entry: TableEntry, keys: Sequence[str], payload: Sequence[str],
++               specs: dict[str, ColumnSpec], period: Period | None, date_column: str | None,
++               period_timezone: str, fetch_size: int) -> Index:
++    query, params = _fingerprint_query(entry, keys, payload, specs, period, date_column, period_timezone)
++    # Only key and digest leave the database on the initial scan.
++    query = sql.SQL("SELECT key_text, row_md5 FROM ({}) AS fingerprints").format(query)
++    return build_index(_stream(conn, query, params, fetch_size))
+ 
+-    select_cols = list(dict.fromkeys([*key_columns, *payload_columns]))
+-    col_sql = sql.SQL(", ").join(sql.Identifier(c) for c in select_cols)
+ 
+-    tuple_placeholders = []
+-    params: list[Any] = []
+-    for key in keys:
+-        tuple_placeholders.append(
+-            sql.SQL("({})").format(
+-                sql.SQL(", ").join(sql.Placeholder() for _ in key_columns)
+-            )
+-        )
+-        params.extend(key)
+-
+-    query = sql.SQL("SELECT {} FROM {} WHERE ({}) IN ({})").format(
+-        col_sql,
+-        table_ident(entry),
+-        sql.SQL(", ").join(sql.Identifier(c) for c in key_columns),
+-        sql.SQL(", ").join(tuple_placeholders),
+-    )
+-
+-    result: dict[tuple[Any, ...], dict[str, Any]] = {}
+-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+-        cur.execute(query, params)
+-        for row in cur.fetchall():
+-            key = tuple(row[c] for c in key_columns)
+-            result[key] = {c: stringify(row.get(c)) for c in payload_columns}
++def fetch_payloads(conn: PgConnection, entry: TableEntry, keys: Sequence[str], payload: Sequence[str],
++                   specs: dict[str, ColumnSpec], period: Period | None, date_column: str | None,
++                   period_timezone: str, fetch_size: int,
++                   pairs: set[Pair]) -> dict[Pair, list[str | None]]:
++    if not pairs:
++        return {}
++    query, params = _fingerprint_query(entry, keys, payload, specs, period, date_column, period_timezone)
++    ordered = sorted(pairs)
++    # A single diagnostic scan per side, not one full scan per difference/hash.
++    # C collation enforces byte equality even with nondeterministic database collations.
++    query = sql.SQL("""
++        SELECT DISTINCT a.key_text COLLATE "C", a.row_md5 COLLATE "C", a.payload_text COLLATE "C"
++        FROM ({}) AS a
++        JOIN unnest(%s::text[], %s::text[]) AS w(key_text, row_md5)
++          ON a.key_text COLLATE "C" = w.key_text COLLATE "C"
++         AND a.row_md5 COLLATE "C" = w.row_md5 COLLATE "C"
++        """).format(query)
++    params.extend([[k for k, _ in ordered], [h for _, h in ordered]])
++    result: dict[Pair, list[str | None]] = {}
++    for key, digest, raw in _stream(conn, query, params, fetch_size):
++        pair = (key, digest)
++        values = json.loads(raw)
++        if pair in result and result[pair] != values:
++            raise RuntimeError("Fingerprint collision detected while fetching diagnostic rows")
++        result[pair] = values
++    if result.keys() != pairs:
++        raise RuntimeError(f"Diagnostic rows no longer match the comparison scope: {len(pairs - result.keys())} missing")
+     return result
+-
+-
+-def fetch_example_by_md5(
+-    conn: PgConnection,
+-    entry: TableEntry,
+-    payload_columns: Sequence[str],
+-    period: Period | None,
+-    date_column: str | None,
+-    md5_value: str,
+-) -> dict[str, Any] | None:
+-    """One example row for a given payload MD5 (MD5-only mode samples)."""
+-    if not payload_columns:
+-        return None
+-
+-    where_sql, params = build_where(entry, period, date_column)
+-    col_sql = sql.SQL(", ").join(sql.Identifier(c) for c in payload_columns)
+-    # Types optional here — sample path; prefer passing via caller later if needed
+-    md5_expr = _md5_expr(payload_columns)
+-
+-    # Filter in outer query so we don't scan more than needed beyond period
+-    inner = sql.SQL("SELECT {}, {} AS row_md5 FROM {}{}").format(
+-        col_sql, md5_expr, table_ident(entry), where_sql
+-    )
+-    query = sql.SQL(
+-        "SELECT * FROM ({}) AS _q WHERE row_md5 = %s LIMIT 1"
+-    ).format(inner)
+-
+-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+-        cur.execute(query, list(params) + [md5_value])
+-        row = cur.fetchone()
+-        if not row:
+-            return None
+-        return {c: stringify(row.get(c)) for c in payload_columns}
+-
+diff --git a/src/dwh_compare/diff.py b/src/dwh_compare/diff.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c635669c0165f2da36ad2dcce99a55a4a86b76fe
+--- /dev/null
++++ b/src/dwh_compare/diff.py
+@@ -0,0 +1,206 @@
++"""Pure comparison policy and multiset accounting, independent of PostgreSQL I/O."""
++from __future__ import annotations
++
++import json
++from collections import Counter, defaultdict
++from dataclasses import dataclass
++from typing import Any, Iterable, Sequence
++
++from dwh_compare.models import (
++    DEFAULT_DATE_CANDIDATES, DuplicateKey, RowDiff, SchemaDiff, TableEntry, TableResult,
++)
++
++# key is canonical JSON array of strings/NULL; digest is the payload fingerprint.
++Pair = tuple[str, str]
++Index = dict[str, Counter[str]]
++
++
++@dataclass(frozen=True)
++class ColumnSpec:
++    data_type: str
++    udt_schema: str
++    udt_name: str
++    formatted_type: str
++    nullable: bool
++    domain_schema: str | None = None
++    domain_name: str | None = None
++    collation_schema: str | None = None
++    collation_name: str | None = None
++
++    def as_dict(self) -> dict[str, Any]:
++        return vars(self).copy()
++
++
++def schema_diffs(source: dict[str, ColumnSpec], target: dict[str, ColumnSpec],
++                 ignored: set[str], source_pk: Sequence[str], target_pk: Sequence[str],
++                 required: Sequence[str] = ()) -> list[SchemaDiff]:
++    """Postgres identifiers are exact; ignore list alone is case-insensitive."""
++    required_set = set(required)
++    src = {c for c in source if c.lower() not in ignored or c in required_set}
++    tgt = {c for c in target if c.lower() not in ignored or c in required_set}
++    result = [SchemaDiff(kind="missing_in_target", column=c, source=source[c].as_dict())
++              for c in sorted(src - tgt)]
++    result.extend(SchemaDiff(kind="missing_in_source", column=c, target=target[c].as_dict())
++                  for c in sorted(tgt - src))
++    for c in sorted(src & tgt):
++        if source[c] != target[c]:
++            result.append(SchemaDiff(kind="column_definition", column=c,
++                                     source=source[c].as_dict(), target=target[c].as_dict()))
++    if list(source_pk) != list(target_pk):
++        result.append(SchemaDiff(kind="primary_key", source=list(source_pk), target=list(target_pk)))
++    return result
++
++
++def resolve_key_and_payload(all_columns: Sequence[str], entry: TableEntry,
++                            global_ignore: list[str], key_columns: Sequence[str]) -> tuple[list[str], list[str]]:
++    ignored = entry.effective_ignore(global_ignore)
++    columns = set(all_columns)
++    keys = list(key_columns)
++    if any(k not in columns for k in keys):
++        raise ValueError(f"Key columns not found in {entry.full_name}: {sorted(set(keys) - columns)}")
++    if entry.mode == "multiset":
++        keys = []
++    elif keys:
++        excluded = [k for k in keys if k.lower() in ignored]
++        if excluded:
++            if entry.keys is not None or entry.mode != "auto" or len(excluded) != len(keys):
++                raise ValueError(f"Key intersects ignore: {excluded}; specify a complete business key, "
++                                 "restore ignored columns, or explicitly choose multiset")
++            # Only an entirely ignored automatic PK permits implicit multiset fallback.
++            keys = []
++    if entry.mode in {"unique_key", "grouped_key"} and not keys:
++        raise ValueError(f"{entry.mode} requires a usable key")
++    payload = sorted(c for c in all_columns if c.lower() not in ignored and c not in keys)
++    if not payload and not keys:
++        raise ValueError("No comparable columns remain after ignore")
++    return keys, payload
++
++
++def pick_date_column(entry: TableEntry, columns: Sequence[str]) -> str | None:
++    if entry.date_column is not None:
++        if entry.date_column not in columns:
++            raise ValueError(f"Date column {entry.date_column!r} not found in {entry.full_name}")
++        return entry.date_column
++    if not entry.auto_date_column:
++        return None
++    candidates = [c for c in DEFAULT_DATE_CANDIDATES if c in columns]
++    if len(candidates) > 1:
++        raise ValueError(f"Ambiguous date column: {candidates}; specify date_column")
++    return candidates[0] if candidates else None
++
++
++def build_index(rows: Iterable[tuple[str, str]]) -> Index:
++    index: Index = defaultdict(Counter)
++    for key, digest in rows:
++        index[key][digest] += 1
++    return dict(index)
++
++
++def key_dict(key: str, key_columns: Sequence[str]) -> dict[str, Any]:
++    return dict(zip(key_columns, json.loads(key), strict=True))
++
++
++@dataclass(frozen=True)
++class SampleRequest:
++    status: str
++    key: str
++    source_hash: str | None = None
++    target_hash: str | None = None
++    count: int = 1
++
++    @property
++    def source_pair(self) -> Pair | None:
++        return (self.key, self.source_hash) if self.source_hash is not None else None
++
++    @property
++    def target_pair(self) -> Pair | None:
++        return (self.key, self.target_hash) if self.target_hash is not None else None
++
++
++@dataclass
++class DiffPlan:
++    samples: list[SampleRequest]
++    changed: list[SampleRequest]
++
++
++def compare_indexes(source: Index, target: Index, result: TableResult,
++                    sample_limit: int | None) -> DiffPlan:
++    """Exact multiplicity accounting; no arbitrary pairing inside repeated keys.
++
++    unique_key: duplicate business keys invalidate matching. For grouped_key and
++    multiset, unmatched occurrences stay on their respective sides.
++    """
++    result.source_count = sum(sum(c.values()) for c in source.values())
++    result.target_count = sum(sum(c.values()) for c in target.values())
++    limit = sample_limit
++    all_keys = sorted(source.keys() | target.keys())
++    if result.mode != "multiset":
++        for k in all_keys:
++            ns = sum(source.get(k, {}).values())
++            nt = sum(target.get(k, {}).values())
++            result.source_duplicate_keys += int(ns > 1)
++            result.target_duplicate_keys += int(nt > 1)
++            result.source_duplicate_rows += max(0, ns - 1)
++            result.target_duplicate_rows += max(0, nt - 1)
++            if (ns > 1 or nt > 1) and (limit is None or len(result.duplicate_samples) < limit):
++                result.duplicate_samples.append(DuplicateKey(key=key_dict(k, result.key_columns),
++                                                            source_count=ns, target_count=nt))
++    if result.mode == "unique_key" and (result.source_duplicate_keys or result.target_duplicate_keys):
++        result.status = "differ"
++        result.data_status = "invalid_key"
++        result.error = "Business key is not unique; choose the correct grain or grouped_key explicitly"
++        return DiffPlan([], [])
++
++    result.matched = result.missing_in_target = result.missing_in_source = result.values_differ = 0
++    samples: list[SampleRequest] = []
++    changed: list[SampleRequest] = []
++    sample_counts: Counter[str] = Counter()
++
++    def sample(item: SampleRequest) -> None:
++        if limit is None or sample_counts[item.status] < limit:
++            samples.append(item)
++            sample_counts[item.status] += 1
++
++    for key in all_keys:
++        src = source.get(key, Counter())
++        tgt = target.get(key, Counter())
++        result.matched += sum((src & tgt).values())
++        only_src, only_tgt = src - tgt, tgt - src
++        if result.mode == "unique_key" and only_src and only_tgt:
++            item = SampleRequest("values_differ", key, next(iter(only_src)), next(iter(only_tgt)))
++            result.values_differ += 1
++            changed.append(item)
++            sample(item)
++            continue
++        for digest, count in sorted(only_src.items()):
++            result.missing_in_target += count
++            sample(SampleRequest("missing_in_target", key, source_hash=digest, count=count))
++        for digest, count in sorted(only_tgt.items()):
++            result.missing_in_source += count
++            sample(SampleRequest("missing_in_source", key, target_hash=digest, count=count))
++
++    if (result.source_count != result.matched + result.values_differ + result.missing_in_target or
++            result.target_count != result.matched + result.values_differ + result.missing_in_source):
++        raise RuntimeError("Row accounting invariant violated")
++    different = bool(result.values_differ or result.missing_in_source or result.missing_in_target)
++    result.status = "differ" if different else "ok"
++    result.data_status = "fail" if different else "pass"
++    return DiffPlan(samples, changed)
++
++
++def row_diff(item: SampleRequest, key_columns: Sequence[str], columns: Sequence[str],
++             source: dict[Pair, list[str | None]], target: dict[Pair, list[str | None]]) -> RowDiff:
++    from dwh_compare.models import ColumnDiff
++    src = source[item.source_pair] if item.source_pair is not None else None
++    tgt = target[item.target_pair] if item.target_pair is not None else None
++    if ((src is not None and len(src) != len(columns)) or
++            (tgt is not None and len(tgt) != len(columns))):
++        raise RuntimeError("Diagnostic payload width does not match comparison schema")
++    differences = [ColumnDiff(column=c, source=src[i] if src is not None else None,
++                              target=tgt[i] if tgt is not None else None)
++                   for i, c in enumerate(columns)
++                   if src is None or tgt is None or src[i] != tgt[i]]
++    if src is not None and tgt is not None and not differences:
++        raise RuntimeError("Different fingerprints returned identical canonical payloads")
++    return RowDiff(status=item.status, key=key_dict(item.key, key_columns), count=item.count,
++                   source_hash=item.source_hash, target_hash=item.target_hash, columns=differences)
+diff --git a/src/dwh_compare/models.py b/src/dwh_compare/models.py
+index 8986ba1a1b69c45e424f44d899ff02839010ee05..1d84d502a74a42987a574d566968cecaca3e2f90 100644
+--- a/src/dwh_compare/models.py
++++ b/src/dwh_compare/models.py
+@@ -3,20 +3,19 @@
+ from __future__ import annotations
+ 
+ from datetime import date, datetime, timedelta
+-from typing import Any
++from typing import Any, Literal
++from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+ 
+-from pydantic import BaseModel, Field, model_validator
++from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+ 
+ 
+ DEFAULT_IGNORE_COLUMNS: frozenset[str] = frozenset(
+     {
+         "id",
+         "rid",
+-        "source_id",
+         "created_at",
+         "modified_at",
+         "updated_at",
+-        "deleted_at",
+         "created_by",
+         "modified_by",
+         "updated_by",
+@@ -38,44 +37,39 @@ DEFAULT_DATE_CANDIDATES: tuple[str, ...] = (
+ )
+ 
+ 
+-class ServerConfig(BaseModel):
++class StrictModel(BaseModel):
++    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
++
++
++class ServerConfig(StrictModel):
+     host: str = "localhost"
+-    port: int = 5432
++    port: int = Field(default=5432, ge=1, le=65535)
+     user: str
+-    password: str = ""
++    password: str = Field(default="", repr=False)
+     sslmode: str | None = None
+-    connect_timeout: int = 30
++    connect_timeout: int = Field(default=30, gt=0)
+ 
+ 
+-class DatabaseConfig(BaseModel):
++class DatabaseConfig(StrictModel):
+     host: str = "localhost"
+-    port: int = 5432
++    port: int = Field(default=5432, ge=1, le=65535)
+     database: str
+     user: str
+-    password: str = ""
++    password: str = Field(default="", repr=False)
+     sslmode: str | None = None
+-    connect_timeout: int = 30
++    connect_timeout: int = Field(default=30, gt=0)
+ 
+     @classmethod
+     def from_server(cls, server: ServerConfig, database: str) -> DatabaseConfig:
+         return cls(database=database, **server.model_dump())
+ 
+-    def dsn(self) -> str:
+-        parts = [
+-            f"host={self.host}",
+-            f"port={self.port}",
+-            f"dbname={self.database}",
+-            f"user={self.user}",
+-            f"connect_timeout={self.connect_timeout}",
+-        ]
+-        if self.password:
+-            parts.append(f"password={self.password}")
+-        if self.sslmode:
+-            parts.append(f"sslmode={self.sslmode}")
+-        return " ".join(parts)
+-
+-
+-class AppConfig(BaseModel):
++    def connection_kwargs(self) -> dict[str, Any]:
++        values = self.model_dump(exclude_none=True)
++        values["dbname"] = values.pop("database")
++        return values
++
++
++class AppConfig(StrictModel):
+     server: ServerConfig | None = None
+     source_database: str | None = None
+     target_database: str | None = None
+@@ -86,14 +80,29 @@ class AppConfig(BaseModel):
+         default_factory=lambda: sorted(DEFAULT_IGNORE_COLUMNS),
+         description="Technical columns excluded from MD5",
+     )
+-    sample_limit: int | None = 20
+-    fetch_size: int = 10_000
++    sample_limit: int | None = Field(default=20, ge=0)
++    fetch_size: int = Field(default=10_000, gt=0)
++    statement_timeout_ms: int = Field(default=300_000, ge=0)
++    period_timezone: str = "UTC"
++
++    @field_validator("period_timezone")
++    @classmethod
++    def valid_timezone(cls, value: str) -> str:
++        try:
++            ZoneInfo(value)
++        except (ZoneInfoNotFoundError, ValueError) as exc:
++            raise ValueError("period_timezone must be an IANA timezone") from exc
++        return value
+ 
+     @model_validator(mode="after")
+     def resolve_endpoints(self) -> AppConfig:
++        explicit = self.source is not None or self.target is not None
++        shared = any(v is not None for v in (self.server, self.source_database, self.target_database))
++        if explicit and shared:
++            raise ValueError("Use either source/target or server/database blocks, not both")
+         if self.source is not None and self.target is not None:
+             return self
+-        if self.server and self.source_database and self.target_database:
++        if not explicit and self.server and self.source_database and self.target_database:
+             object.__setattr__(
+                 self, "source", DatabaseConfig.from_server(self.server, self.source_database)
+             )
+@@ -117,7 +126,7 @@ class AppConfig(BaseModel):
+         return self.target
+ 
+ 
+-class TableEntry(BaseModel):
++class TableEntry(StrictModel):
+     """Table from registry. Fields to compare are NOT listed — all except ignore."""
+ 
+     schema_name: str = Field(alias="schema")
+@@ -126,11 +135,36 @@ class TableEntry(BaseModel):
+     # Optional override; by default PK is taken from Postgres
+     keys: list[str] | None = None
+     ignore_columns: list[str] = Field(default_factory=list)
++    include_columns: list[str] = Field(default_factory=list)
++    mode: Literal["auto", "unique_key", "grouped_key", "multiset"] = "auto"
++    auto_date_column: bool = False
+     date_column: str | None = None
+     where: str | None = None
+     label: str | None = None
+ 
+-    model_config = {"populate_by_name": True}
++    model_config = ConfigDict(populate_by_name=True)
++
++    @model_validator(mode="after")
++    def validate_entry(self) -> TableEntry:
++        if not self.schema_name.strip() or not self.table.strip():
++            raise ValueError("schema and table must not be empty")
++        if self.date_column is not None and not self.date_column.strip():
++            raise ValueError("date_column must not be empty")
++        if self.where is not None and not self.where.strip():
++            raise ValueError("where must not be empty")
++        for name in ("keys", "ignore_columns", "include_columns"):
++            values = getattr(self, name) or []
++            if any(not v.strip() for v in values) or len(values) != len(set(values)):
++                raise ValueError(f"{name} contains empty or duplicate names")
++        if self.keys == []:
++            raise ValueError("Use mode: multiset instead of an empty keys list")
++        if self.mode == "multiset" and self.keys is not None:
++            raise ValueError("multiset mode cannot specify keys")
++        if self.mode == "grouped_key" and self.keys is None:
++            raise ValueError("grouped_key requires explicit keys")
++        if {c.lower() for c in self.ignore_columns} & {c.lower() for c in self.include_columns}:
++            raise ValueError("include_columns conflicts with table ignore_columns")
++        return self
+ 
+     @property
+     def full_name(self) -> str:
+@@ -141,12 +175,22 @@ class TableEntry(BaseModel):
+         return self.label or self.full_name
+ 
+     def effective_ignore(self, global_ignore: list[str]) -> set[str]:
+-        return {c.lower() for c in global_ignore} | {c.lower() for c in self.ignore_columns}
++        return (
++            {c.lower() for c in global_ignore} | {c.lower() for c in self.ignore_columns}
++        ) - {c.lower() for c in self.include_columns}
+ 
+ 
+-class Registry(BaseModel):
++class Registry(StrictModel):
+     tables: list[TableEntry] = Field(default_factory=list)
+ 
++    @model_validator(mode="after")
++    def unique_tables(self) -> Registry:
++        names = [t.full_name for t in self.tables]
++        labels = [t.display_name for t in self.tables]
++        if len(names) != len(set(names)) or len(labels) != len(set(labels)):
++            raise ValueError("Duplicate table or report label in registry")
++        return self
++
+     def enabled_tables(
+         self,
+         only: list[str] | None = None,
+@@ -155,9 +199,15 @@ class Registry(BaseModel):
+         result = [t for t in self.tables if t.enabled]
+         if schemas:
+             schema_set = {s.lower() for s in schemas}
++            unknown = schema_set - {t.schema_name.lower() for t in result}
++            if unknown:
++                raise ValueError(f"Unknown or disabled selected schemas: {', '.join(sorted(unknown))}")
+             result = [t for t in result if t.schema_name.lower() in schema_set]
+         if only:
+             names = {n.lower() for n in only}
++            unknown = names - {name.lower() for t in result for name in (t.full_name, t.table)}
++            if unknown:
++                raise ValueError(f"Unknown or disabled selected tables: {', '.join(sorted(unknown))}")
+             result = [
+                 t
+                 for t in result
+@@ -200,9 +250,9 @@ class Period(BaseModel):
+         d = date.fromisoformat(value)
+         return cls(start=d, end=d)
+ 
+-    def as_datetimes(self) -> tuple[datetime, datetime]:
+-        start_dt = datetime.combine(self.start, datetime.min.time())
+-        end_dt = datetime.combine(self.end + timedelta(days=1), datetime.min.time())
++    def as_datetimes(self, tz: ZoneInfo | None = None) -> tuple[datetime, datetime]:
++        start_dt = datetime.combine(self.start, datetime.min.time(), tzinfo=tz)
++        end_dt = datetime.combine(self.end + timedelta(days=1), datetime.min.time(), tzinfo=tz)
+         return start_dt, end_dt
+ 
+ 
+@@ -213,50 +263,95 @@ class ColumnDiff(BaseModel):
+ 
+ 
+ class RowDiff(BaseModel):
+-    status: str  # missing_in_target | missing_in_source | values_differ
++    status: Literal["missing_in_target", "missing_in_source", "values_differ"]
+     key: dict[str, Any] = Field(default_factory=dict)
+-    # Only columns whose values differ (or all payload if row is missing on one side)
++    count: int = 1
++    source_hash: str | None = None
++    target_hash: str | None = None
+     columns: list[ColumnDiff] = Field(default_factory=list)
+ 
+ 
++class SchemaDiff(BaseModel):
++    kind: str
++    column: str | None = None
++    source: Any = None
++    target: Any = None
++
++
++class DuplicateKey(BaseModel):
++    key: dict[str, Any]
++    source_count: int
++    target_count: int
++
++
+ class TableResult(BaseModel):
+     table: str
+-    status: str  # ok | differ | error | skipped
+-    source_count: int = 0
+-    target_count: int = 0
+-    matched: int = 0
+-    missing_in_target: int = 0
+-    missing_in_source: int = 0
+-    values_differ: int = 0
++    status: Literal["ok", "differ", "error", "skipped"]
++    mode: str | None = None
++    schema_status: Literal["pass", "fail", "not_checked"] = "not_checked"
++    data_status: Literal["pass", "fail", "invalid_key", "not_checked"] = "not_checked"
++    source_count: int | None = None
++    target_count: int | None = None
++    matched: int | None = None
++    missing_in_target: int | None = None
++    missing_in_source: int | None = None
++    values_differ: int | None = None
++    source_duplicate_keys: int = 0
++    target_duplicate_keys: int = 0
++    source_duplicate_rows: int = 0
++    target_duplicate_rows: int = 0
++    duplicate_samples: list[DuplicateKey] = Field(default_factory=list)
++    schema_diffs: list[SchemaDiff] = Field(default_factory=list)
+     samples: list[RowDiff] = Field(default_factory=list)
++    column_diff_counts: dict[str, int] | None = None
+     error: str | None = None
+     compared_columns: list[str] = Field(default_factory=list)
++    key_columns: list[str] = Field(default_factory=list)
++    ignored_columns: list[str] = Field(default_factory=list)
+     date_column: str | None = None
++    where: str | None = None
++    duration_seconds: float | None = None
+ 
+     @property
+     def has_diffs(self) -> bool:
+-        return (
+-            self.missing_in_target > 0
+-            or self.missing_in_source > 0
+-            or self.values_differ > 0
+-            or self.status == "error"
+-        )
++        return self.status in {"differ", "error"}
+ 
+ 
+ class RunReport(BaseModel):
+     started_at: datetime
+     finished_at: datetime | None = None
+     period: Period | None = None
++    period_timezone: str = "UTC"
++    source_snapshot: dict[str, str] | None = None
++    target_snapshot: dict[str, str] | None = None
+     results: list[TableResult] = Field(default_factory=list)
+ 
++    @computed_field
++    @property
++    def status(self) -> Literal["PASS", "FAIL", "ERROR", "INCOMPLETE"]:
++        if any(r.status == "error" for r in self.results):
++            return "ERROR"
++        if any(r.status == "skipped" for r in self.results) or not self.results:
++            return "INCOMPLETE"
++        if any(r.status == "differ" for r in self.results):
++            return "FAIL"
++        return "PASS"
++
++    @computed_field
+     @property
+     def ok(self) -> bool:
+-        return all(not r.has_diffs for r in self.results)
++        return self.status == "PASS"
++
++    def exit_code(self, fail_on_diff: bool = True) -> int:
++        return {"PASS": 0, "FAIL": 1 if fail_on_diff else 0,
++                "ERROR": 2, "INCOMPLETE": 3}[self.status]
+ 
++    @computed_field
+     @property
+     def summary(self) -> dict[str, int]:
+         return {
+             "tables": len(self.results),
++            "data_checked": sum(r.data_status in {"pass", "fail"} for r in self.results),
+             "ok": sum(1 for r in self.results if r.status == "ok"),
+             "differ": sum(1 for r in self.results if r.status == "differ"),
+             "error": sum(1 for r in self.results if r.status == "error"),
+diff --git a/src/dwh_compare/report.py b/src/dwh_compare/report.py
+index 237bb0497b0b890ec8f7baa0a04a1b0a169e3c79..18cfcffac7b2742722b04d5c2cf6bdaaadeaef75 100644
+--- a/src/dwh_compare/report.py
++++ b/src/dwh_compare/report.py
+@@ -1,5 +1,4 @@
+-"""Human-readable and machine-readable reports."""
+-
++"""Human-readable and machine-readable reports; unchecked metrics remain null."""
+ from __future__ import annotations
+ 
+ import json
+@@ -7,84 +6,69 @@ from pathlib import Path
+ 
+ from rich.console import Console
+ from rich.table import Table
++from rich.text import Text
+ 
+ from dwh_compare.models import RunReport, TableResult
+ 
+ console = Console()
+ 
+ 
++def _metric(value: int | None) -> str:
++    return "—" if value is None else str(value)
++
++
+ def print_report(report: RunReport) -> None:
+     summary = report.summary
+-    period_s = (
+-        f"{report.period.start} .. {report.period.end}" if report.period else "full table"
+-    )
+-    console.print()
++    period_s = f"{report.period.start} .. {report.period.end}" if report.period else "full table"
+     console.rule("[bold]DWH Compare Report")
+-    console.print(f"Period: [cyan]{period_s}[/cyan]")
+-    if report.finished_at:
+-        console.print(
+-            f"Finished: {report.finished_at.isoformat()}  "
+-            f"(started {report.started_at.isoformat()})"
+-        )
+-    console.print(
+-        f"Tables: {summary['tables']}  "
+-        f"[green]ok={summary['ok']}[/green]  "
+-        f"[yellow]differ={summary['differ']}[/yellow]  "
+-        f"[red]error={summary['error']}[/red]  "
+-        f"skipped={summary['skipped']}"
+-    )
+-    console.print()
+-
++    console.print(f"Period: {period_s} ({report.period_timezone})", markup=False)
++    console.print(f"Data coverage: {summary['data_checked']}/{summary['tables']}; "
++                  f"ok={summary['ok']} differ={summary['differ']} error={summary['error']} skipped={summary['skipped']}",
++                  markup=False)
++    for label, snap in (("Source", report.source_snapshot), ("Target", report.target_snapshot)):
++        if snap:
++            console.print(f"{label}: {snap['database']} snapshot={snap['snapshot']} "
++                          f"at {snap['transaction_time']}", markup=False)
+     overview = Table(show_header=True, header_style="bold")
+-    overview.add_column("Table")
+-    overview.add_column("Status")
+-    overview.add_column("Src", justify="right")
+-    overview.add_column("Tgt", justify="right")
+-    overview.add_column("Match", justify="right")
+-    overview.add_column("Only src", justify="right")
+-    overview.add_column("Only tgt", justify="right")
+-    overview.add_column("≠ rows", justify="right")  # same key, different payload MD5
+-
++    for name in ("Table", "Status", "Mode", "Schema", "Data"):
++        overview.add_column(name)
++    for name in ("Src", "Tgt", "Match", "Only src", "Only tgt", "≠ rows"):
++        overview.add_column(name, justify="right")
+     for r in report.results:
+-        style = {
+-            "ok": "green",
+-            "differ": "yellow",
+-            "error": "red",
+-            "skipped": "dim",
+-        }.get(r.status, "")
+-        overview.add_row(
+-            r.table,
+-            f"[{style}]{r.status}[/{style}]",
+-            str(r.source_count),
+-            str(r.target_count),
+-            str(r.matched),
+-            str(r.missing_in_target),
+-            str(r.missing_in_source),
+-            str(r.values_differ),
+-        )
++        style = {"ok": "green", "differ": "yellow", "error": "red", "skipped": "dim"}[r.status]
++        overview.add_row(Text(r.table), Text(r.status, style=style), r.mode or "—", r.schema_status, r.data_status,
++                         *(_metric(v) for v in (r.source_count, r.target_count, r.matched,
++                                                r.missing_in_target, r.missing_in_source, r.values_differ)))
+     console.print(overview)
+-
+     for r in report.results:
+-        if r.status == "error":
+-            console.print(f"\n[red]ERROR[/red] {r.table}: {r.error}")
+-        elif r.status == "skipped":
+-            console.print(f"\n[dim]SKIP[/dim] {r.table}: {r.error}")
+-        elif r.has_diffs and r.samples:
++        if r.error:
++            console.print(f"{r.status.upper()} {r.table}: {r.error}", markup=False)
++        for item in r.schema_diffs:
++            console.print(f"  schema {item.kind} {item.column or ''}: source={item.source!r} target={item.target!r}", markup=False)
++        if r.source_duplicate_keys or r.target_duplicate_keys:
++            console.print(f"  duplicate keys: source={r.source_duplicate_keys} target={r.target_duplicate_keys}; "
++                          f"extra occurrences: {r.source_duplicate_rows}/{r.target_duplicate_rows}", markup=False)
++            for sample in r.duplicate_samples:
++                console.print(f"    {sample.key!r}: {sample.source_count}/{sample.target_count}", markup=False)
++        if r.column_diff_counts:
++            changed = sorted(((c, n) for c, n in r.column_diff_counts.items() if n), key=lambda x: (-x[1], x[0]))
++            if changed:
++                console.print(f"  Changed columns (all changed unique-key rows): {changed}", markup=False)
++        if r.samples:
+             _print_samples(r)
++    style = {"PASS": "green", "FAIL": "red", "ERROR": "red", "INCOMPLETE": "yellow"}[report.status]
++    console.print(Text(f"RESULT: {report.status}", style=f"bold {style}"))
+ 
+ 
+ def _print_samples(result: TableResult) -> None:
+-    console.print(f"\n[yellow]Diffs[/yellow] {result.table}:")
++    console.print(f"Diffs {result.table}:", markup=False)
+     for sample in result.samples:
+-        key_s = ", ".join(f"{k}={v!r}" for k, v in sample.key.items() if k != "md5")
+-        header = f"  • [{sample.status}]"
+-        if key_s:
+-            header = f"{header} {key_s}"
+-        console.print(header)
++        key_s = ", ".join(f"{k}={v!r}" for k, v in sample.key.items())
++        console.print(f"  • {sample.status} ×{sample.count} {key_s}", markup=False)
+         for col in sample.columns:
+-            console.print(
+-                f"      {col.column}:  source={col.source!r}  target={col.target!r}"
+-            )
++            source = repr(col.source) if sample.status != "missing_in_source" else "<absent row>"
++            target = repr(col.target) if sample.status != "missing_in_target" else "<absent row>"
++            console.print(f"      {col.column}: source={source} target={target}", markup=False)
+ 
+ 
+ def write_json(report: RunReport, path: str | Path) -> None:
+@@ -92,31 +76,11 @@ def write_json(report: RunReport, path: str | Path) -> None:
+ 
+ 
+ def write_json_summary(report: RunReport, path: str | Path) -> None:
+-    payload = {
+-        "started_at": report.started_at.isoformat(),
+-        "finished_at": report.finished_at.isoformat() if report.finished_at else None,
+-        "period": (
+-            {"start": report.period.start.isoformat(), "end": report.period.end.isoformat()}
+-            if report.period
+-            else None
+-        ),
+-        "ok": report.ok,
+-        "summary": report.summary,
+-        "results": [
+-            {
+-                "table": r.table,
+-                "status": r.status,
+-                "source_count": r.source_count,
+-                "target_count": r.target_count,
+-                "matched": r.matched,
+-                "missing_in_target": r.missing_in_target,
+-                "missing_in_source": r.missing_in_source,
+-                "values_differ": r.values_differ,
+-                "date_column": r.date_column,
+-                "error": r.error,
+-                "sample_count": len(r.samples),
+-            }
+-            for r in report.results
+-        ],
+-    }
++    payload = report.model_dump(mode="json", exclude={"results"})
++    payload["results"] = []
++    for r in report.results:
++        item = r.model_dump(mode="json", exclude={"samples", "duplicate_samples"})
++        item["sample_count"] = len(r.samples)
++        item["duplicate_sample_count"] = len(r.duplicate_samples)
++        payload["results"].append(item)
+     Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+diff --git a/tests/test_comparator.py b/tests/test_comparator.py
+index 486e66867f8fe2eb7385d132b50640ad80bb4929..22b6240b0932b7de2c0e9b017ecc06a5f63e0393 100644
+--- a/tests/test_comparator.py
++++ b/tests/test_comparator.py
+@@ -1,35 +1,68 @@
+-from dwh_compare.comparator import diff_md5_maps
+-from dwh_compare.models import ColumnDiff
++import json
++from dwh_compare.diff import build_index, compare_indexes, row_diff
++from dwh_compare.models import TableResult
++
++
++def idx(*rows):
++    return build_index((json.dumps([key]), digest) for key, digest in rows)
+ 
+ 
+ def test_maps_ok():
+-    m = {("1",): "h1", ("2",): "h2"}
+-    result, differ = diff_md5_maps(
+-        m, m, ["id"], ["amount"], "t", None, 10
+-    )
+-    assert result.status == "ok"
+-    assert result.matched == 2
+-    assert differ == []
+-
+-
+-def test_maps_differ_lazy_keys():
+-    src = {("1",): "aaa", ("2",): "bbb"}
+-    tgt = {("1",): "aXX", ("3",): "ccc"}
+-    result, differ = diff_md5_maps(
+-        src, tgt, ["id"], ["amount"], "t", None, 10
+-    )
+-    assert result.status == "differ"
+-    assert result.values_differ == 1
+-    assert result.missing_in_target == 1
+-    assert result.missing_in_source == 1
+-    assert differ == [("1",)]  # only MD5 mismatch keys for field fetch
+-    # missing samples have no columns
+-    assert all(not s.columns for s in result.samples)
+-
+-
+-def test_column_filter():
+-    cols = [
+-        ColumnDiff(column="amount", source="10", target="11"),
+-        ColumnDiff(column="status", source="ok", target="ok"),
+-    ]
+-    assert [c.column for c in cols if c.source != c.target] == ["amount"]
++    m = idx(("1", "h1"), ("2", "h2"))
++    r = TableResult(table="t", status="error", mode="unique_key", key_columns=["id"])
++    plan = compare_indexes(m, m, r, 10)
++    assert r.status == "ok" and r.matched == r.source_count == r.target_count == 2
++    assert not plan.samples and not plan.changed
++
++
++def test_maps_differ_and_sample_limit_per_category():
++    src = idx(("1", "aaa"), ("2", "bbb"))
++    tgt = idx(("1", "aXX"), ("3", "ccc"))
++    r = TableResult(table="t", status="error", mode="unique_key", key_columns=["id"])
++    plan = compare_indexes(src, tgt, r, 1)
++    assert (r.status, r.values_differ, r.missing_in_target, r.missing_in_source) == ("differ", 1, 1, 1)
++    assert {s.status for s in plan.samples} == {"values_differ", "missing_in_target", "missing_in_source"}
++    assert len(plan.changed) == 1
++    item = plan.changed[0]
++    d = row_diff(item, ["id"], ["amount", "status"],
++                 {item.source_pair: ["10", "ok"]}, {item.target_pair: ["11", "ok"]})
++    assert [c.column for c in d.columns] == ["amount"]
++
++
++def test_duplicate_keys_never_disappear():
++    src = idx(("1", "aaa"))
++    tgt = idx(("1", "zzz"), ("1", "aaa"))
++    r = TableResult(table="t", status="error", mode="unique_key", key_columns=["id"])
++    compare_indexes(src, tgt, r, 10)
++    assert (r.status, r.data_status) == ("differ", "invalid_key")
++    assert (r.source_count, r.target_count, r.target_duplicate_rows) == (1, 2, 1)
++    assert r.matched is None
++
++
++def test_grouped_multiset_retains_multiplicity_and_no_arbitrary_pairing():
++    src = idx(("1", "aaa"), ("1", "aaa"), ("1", "bbb"))
++    tgt = idx(("1", "aaa"), ("1", "ccc"))
++    r = TableResult(table="t", status="error", mode="grouped_key", key_columns=["id"])
++    plan = compare_indexes(src, tgt, r, 10)
++    assert (r.matched, r.missing_in_target, r.missing_in_source, r.values_differ) == (1, 2, 1, 0)
++    assert not plan.changed and r.source_duplicate_rows == 2
++
++
++def test_multiset_empty_key_and_null_values():
++    src = build_index([("[]", "a"), ("[]", "a")])
++    tgt = build_index([("[]", "a")])
++    r = TableResult(table="t", status="error", mode="multiset")
++    plan = compare_indexes(src, tgt, r, 10)
++    assert (r.source_count, r.target_count, r.matched, r.missing_in_target) == (2, 1, 1, 1)
++    assert not r.source_duplicate_keys
++    item = plan.samples[0]
++    d = row_diff(item, [], ["v"], {item.source_pair: [None]}, {})
++    assert d.columns[0].source is None and d.status == "missing_in_target"
++
++
++def test_nullable_key_and_zero_sample_limit():
++    src = idx((None, "a"), ("1", "b"))
++    tgt = idx((None, "c"), ("1", "b"))
++    r = TableResult(table="t", status="error", mode="unique_key", key_columns=["id"])
++    plan = compare_indexes(src, tgt, r, 0)
++    assert r.values_differ == 1 and not plan.samples and len(plan.changed) == 1
+diff --git a/tests/test_models.py b/tests/test_models.py
+index 738c52c8572be7176ba6e0c6dda7dbc74ae40c16..e22d0e2ec3e66498f3bfddd16708647fa4018c10 100644
+--- a/tests/test_models.py
++++ b/tests/test_models.py
+@@ -24,3 +24,33 @@ def test_list_tables_loads():
+ 
+     reg = load_registry("config/registry.example.yaml")
+     assert len(reg.enabled_tables()) == 2
++
++
++def test_result_status_and_exit_codes():
++    from datetime import datetime, timezone
++    from dwh_compare.models import RunReport, TableResult
++    report = RunReport(started_at=datetime.now(timezone.utc))
++    assert report.status == "INCOMPLETE" and report.exit_code(False) == 3
++    report.results = [TableResult(table="a", status="ok")]
++    assert report.ok and report.exit_code() == 0
++    report.results.append(TableResult(table="b", status="differ"))
++    assert report.status == "FAIL" and report.exit_code() == 1 and report.exit_code(False) == 0
++    report.results.append(TableResult(table="c", status="skipped"))
++    assert not report.ok and report.exit_code(False) == 3
++    report.results.append(TableResult(table="d", status="error"))
++    assert report.status == "ERROR" and report.exit_code(False) == 2
++    assert report.model_dump(mode="json")["ok"] is False
++
++
++def test_invalid_configuration_and_unknown_selection():
++    import pytest
++    from dwh_compare.models import AppConfig
++    cfg = {"server": {"user": "u"}, "source_database": "s", "target_database": "t"}
++    for extra in ({"fetch_size": 0}, {"sample_limit": -1}, {"period_timezone": "Bogus/Zone"}, {"typo": 1}):
++        with pytest.raises(ValueError):
++            AppConfig.model_validate(cfg | extra)
++    with pytest.raises(ValueError):
++        TableEntry(schema="s", table="t", mode="grouped_key")
++    reg = Registry(tables=[TableEntry(schema="s", table="t")])
++    with pytest.raises(ValueError, match="Unknown"):
++        reg.enabled_tables(only=["t", "typo"])
+diff --git a/tests/test_postgres_integration.py b/tests/test_postgres_integration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..26fd8e9edf6df7ac59067fe6ac9d0c691ff7f357
+--- /dev/null
++++ b/tests/test_postgres_integration.py
+@@ -0,0 +1,198 @@
++"""Exercise the actual PostgreSQL SQL, snapshots, and diagnostic queries.
++
++Use two disposable databases. Never point these tests at production.
++"""
++from __future__ import annotations
++
++import os
++from datetime import date
++from uuid import uuid4
++
++import pytest
++
++from dwh_compare.models import AppConfig, DatabaseConfig, Period, TableEntry
++
++SOURCE_DSN = os.environ.get("DWH_COMPARE_TEST_SOURCE_DSN")
++TARGET_DSN = os.environ.get("DWH_COMPARE_TEST_TARGET_DSN")
++pytestmark = [pytest.mark.integration, pytest.mark.skipif(
++    not SOURCE_DSN or not TARGET_DSN, reason="Set both disposable PostgreSQL test DSNs"
++)]
++
++
++@pytest.fixture
++def pair():
++    import psycopg2
++    from psycopg2.extensions import parse_dsn
++    from psycopg2 import sql
++    from dwh_compare.db import connect
++    from dwh_compare.comparator import run_comparison
++
++    schema = f"cmp_test_{uuid4().hex}"
++    writers = []
++    try:
++        for dsn in (SOURCE_DSN, TARGET_DSN):
++            conn = psycopg2.connect(dsn)
++            conn.autocommit = True
++            writers.append(conn)
++        # Reject aliases of the same database, not merely equal DSN strings.
++        with writers[0].cursor() as cur:
++            cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
++        with writers[1].cursor() as cur:
++            cur.execute("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=%s)", (schema,))
++            if cur.fetchone()[0]:
++                pytest.fail("Source and target test DSNs resolve to the same database")
++            cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
++
++        def config_for(dsn):
++            d = parse_dsn(dsn)
++            return DatabaseConfig(host=d.get("host", "localhost"), port=int(d.get("port", "5432")),
++                                  database=d["dbname"], user=d["user"], password=d.get("password", ""),
++                                  sslmode=d.get("sslmode"))
++
++        class Pair:
++            def execute(self, side, statement, params=None):
++                with writers[side].cursor() as cur:
++                    cur.execute(statement.format(schema=schema), params)
++
++            def both(self, statement, params=None):
++                for side in (0, 1):
++                    self.execute(side, statement, params)
++
++            def entry(self, table="t", **kwargs):
++                return TableEntry(schema=schema, table=table, **kwargs)
++
++            def config(self, **kwargs):
++                return AppConfig(source=config_for(SOURCE_DSN), target=config_for(TARGET_DSN), **kwargs)
++
++            def run(self, *entries, period=None, **kwargs):
++                cfg = self.config(**kwargs)
++                with connect(cfg.source_db) as src, connect(cfg.target_db) as tgt:
++                    return run_comparison(src, tgt, entries, cfg, period)
++
++        yield Pair()
++    finally:
++        for conn in writers:
++            try:
++                with conn.cursor() as cur:
++                    cur.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
++            finally:
++                conn.close()
++
++
++def test_numeric_scale_and_integer_zeroes(pair):
++    pair.both("CREATE TABLE {schema}.t (nk text PRIMARY KEY, amount numeric)")
++    pair.execute(0, "INSERT INTO {schema}.t VALUES ('same', 100.00), ('diff', 100), ('zero', 0.000)")
++    pair.execute(1, "INSERT INTO {schema}.t VALUES ('same', 100), ('diff', 10), ('zero', 0)")
++    report = pair.run(pair.entry())
++    r = report.results[0]
++    assert report.status == "FAIL"
++    assert (r.matched, r.values_differ) == (2, 1)
++    assert r.column_diff_counts == {"amount": 1}
++    assert [(c.source, c.target) for c in r.samples[0].columns] == [("100", "10")]
++
++
++def test_null_and_separator_are_not_ambiguous(pair):
++    pair.both("CREATE TABLE {schema}.t (nk text PRIMARY KEY, a text, b text)")
++    pair.execute(0, "INSERT INTO {schema}.t VALUES (%s,%s,%s), (%s,%s,%s), (%s,%s,%s)",
++                 ("sep", "a\x1fb", "c", "null", None, "x", "empty", "", "x"))
++    pair.execute(1, "INSERT INTO {schema}.t VALUES (%s,%s,%s), (%s,%s,%s), (%s,%s,%s)",
++                 ("sep", "a", "b\x1fc", "null", "\\x00", "x", "empty", None, "x"))
++    r = pair.run(pair.entry()).results[0]
++    assert r.values_differ == 3
++    assert r.column_diff_counts == {"a": 3, "b": 1}
++
++
++def test_duplicate_business_key_and_grouped_mode(pair):
++    pair.both("CREATE TABLE {schema}.t (rid integer PRIMARY KEY, nk text, amount numeric)")
++    pair.execute(0, "INSERT INTO {schema}.t VALUES (1,'x',200)")
++    pair.execute(1, "INSERT INTO {schema}.t VALUES (3,'x',500),(4,'x',200)")
++    r = pair.run(pair.entry(keys=["nk"])).results[0]
++    assert r.data_status == "invalid_key" and r.target_count == 2 and r.target_duplicate_keys == 1
++    r = pair.run(pair.entry(keys=["nk"], mode="grouped_key")).results[0]
++    assert (r.matched, r.missing_in_source, r.values_differ) == (1, 1, 0)
++    assert r.samples[0].columns[0].target == "500"
++
++
++def test_multiset_normalized_hash_and_multiplicity(pair):
++    pair.both("CREATE TABLE {schema}.t (rid integer PRIMARY KEY, amount numeric)")
++    pair.execute(0, "INSERT INTO {schema}.t VALUES (1,10.00),(2,10.0),(3,30)")
++    pair.execute(1, "INSERT INTO {schema}.t VALUES (5,10),(6,40.000)")
++    r = pair.run(pair.entry()).results[0]
++    assert r.mode == "multiset"
++    assert (r.matched, r.missing_in_target, r.missing_in_source) == (1, 2, 1)
++    assert {c.source for s in r.samples for c in s.columns if s.status == "missing_in_target"} == {"10", "30"}
++    assert {c.target for s in r.samples for c in s.columns if s.status == "missing_in_source"} == {"40"}
++
++
++def test_schema_change_and_column_order(pair):
++    pair.execute(0, "CREATE TABLE {schema}.t (nk text PRIMARY KEY, v numeric(12,2))")
++    pair.execute(1, "CREATE TABLE {schema}.t (v numeric(12,2), nk text PRIMARY KEY)")
++    pair.both("INSERT INTO {schema}.t (nk,v) VALUES ('x',1)")
++    assert pair.run(pair.entry()).ok
++    pair.execute(1, "ALTER TABLE {schema}.t ADD COLUMN extra text")
++    r = pair.run(pair.entry()).results[0]
++    assert r.schema_status == "fail" and r.data_status == "not_checked" and r.source_count is None
++    assert r.schema_diffs[0].column == "extra"
++    pair.execute(1, "ALTER TABLE {schema}.t DROP COLUMN extra, ALTER COLUMN v TYPE numeric(12,3)")
++    r = pair.run(pair.entry()).results[0]
++    assert any(d.kind == "column_definition" and d.column == "v" for d in r.schema_diffs)
++
++
++def test_scope_nullable_keys_and_precision(pair):
++    pair.both("CREATE TABLE {schema}.t (nk text, d date, active boolean, v double precision)")
++    pair.both("INSERT INTO {schema}.t VALUES (NULL,'2026-10-24',true,99), (NULL,'2026-10-25',false,88)")
++    pair.execute(0, "INSERT INTO {schema}.t VALUES (NULL,'2026-10-25',true,0.12345671)")
++    pair.execute(1, "INSERT INTO {schema}.t VALUES (NULL,'2026-10-25',true,0.12345672)")
++    r = pair.run(pair.entry(keys=["nk"], date_column="d", where="active"),
++                 period=Period(start=date(2026,10,25),end=date(2026,10,25))).results[0]
++    assert (r.source_count, r.target_count, r.values_differ) == (1, 1, 1)
++    assert r.samples[0].key == {"nk": None}
++    assert r.samples[0].columns[0].source == "0.12345671"
++    assert r.samples[0].columns[0].target == "0.12345672"
++
++
++def test_savepoint_and_incomplete(pair):
++    pair.both("CREATE TABLE {schema}.t (nk text PRIMARY KEY, v integer)")
++    pair.both("CREATE TABLE {schema}.u (nk text PRIMARY KEY, v integer)")
++    pair.both("INSERT INTO {schema}.u VALUES ('ok', 1)")
++    report = pair.run(pair.entry(where="nonexistent_column > 0"), pair.entry("u"))
++    assert report.status == "ERROR"
++    assert [r.status for r in report.results] == ["error", "ok"]
++    assert report.exit_code(False) == 2
++    report = pair.run(pair.entry(), period=Period(start=date(2026,10,25),end=date(2026,10,25)))
++    assert report.status == "INCOMPLETE" and report.exit_code(False) == 3
++
++
++def test_repeatable_read_snapshot(pair):
++    from dwh_compare.db import connect
++    from dwh_compare.comparator import run_comparison
++    pair.both("CREATE TABLE {schema}.t (nk text PRIMARY KEY, v integer)")
++    pair.both("INSERT INTO {schema}.t VALUES ('x', 1)")
++    cfg = pair.config()
++    with connect(cfg.source_db) as src, connect(cfg.target_db) as tgt:
++        # Establish each snapshot before a concurrent commit; both scans must see old state.
++        for conn in (src, tgt):
++            with conn.cursor() as cur:
++                cur.execute("SELECT txid_current_snapshot()")
++        pair.execute(1, "UPDATE {schema}.t SET v=2")
++        report = run_comparison(src, tgt, [pair.entry()], cfg, None)
++        assert report.ok
++    assert pair.run(pair.entry()).status == "FAIL"
++
++
++def test_partial_ignored_pk_and_key_only(pair):
++    pair.both("CREATE TABLE {schema}.t (rid integer, nk text, PRIMARY KEY(rid,nk))")
++    pair.both("INSERT INTO {schema}.t VALUES (1,'x')")
++    assert pair.run(pair.entry()).status == "ERROR"
++    assert pair.run(pair.entry(keys=["nk"])).ok
++    assert pair.run(pair.entry(mode="multiset")).ok
++
++
++def test_timestamptz_period_uses_configured_calendar(pair):
++    pair.both("CREATE TABLE {schema}.t (nk text PRIMARY KEY, d timestamptz, v integer)")
++    pair.both("INSERT INTO {schema}.t VALUES ('prev','2026-10-24 20:59:59+00',1), "
++              "('start','2026-10-24 21:00:00+00',2), ('end','2026-10-25 21:00:00+00',3)")
++    pair.execute(1, "UPDATE {schema}.t SET v=100 WHERE nk <> 'start'")
++    r = pair.run(pair.entry(date_column="d"), period=Period(start=date(2026,10,25),end=date(2026,10,25)),
++                 period_timezone="Europe/Moscow").results[0]
++    assert r.status == "ok" and r.matched == 1
+diff --git a/tests/test_resolve_columns.py b/tests/test_resolve_columns.py
+index 67f55fe4866cd34a77474d97a355b426ae93574a..c84660716c929fe1764adbe25d78c60332b9b8dc 100644
+--- a/tests/test_resolve_columns.py
++++ b/tests/test_resolve_columns.py
+@@ -1,5 +1,6 @@
+-from dwh_compare.db import pick_date_column, resolve_key_and_payload
++from dwh_compare.diff import pick_date_column, resolve_key_and_payload
+ from dwh_compare.models import AppConfig, TableEntry
++import pytest
+ 
+ 
+ def test_ignored_pk_dropped_from_keys():
+@@ -11,7 +12,7 @@ def test_ignored_pk_dropped_from_keys():
+         key_columns=["rid"],
+     )
+     assert keys == []  # rid ignored ⇒ no match key
+-    assert payload == ["order_nk", "amount"]
++    assert payload == ["amount", "order_nk"]
+ 
+ 
+ def test_natural_key_kept():
+@@ -28,7 +29,7 @@ def test_natural_key_kept():
+ 
+ 
+ def test_pick_date_auto():
+-    entry = TableEntry(schema="s", table="t")
++    entry = TableEntry(schema="s", table="t", auto_date_column=True)
+     assert pick_date_column(entry, ["id", "created_at", "amount"]) == "created_at"
+ 
+ 
+@@ -41,3 +42,26 @@ def test_single_server_config():
+         }
+     )
+     assert cfg.source_db.database == "prod"
++
++
++def test_partial_composite_key_is_rejected():
++    with pytest.raises(ValueError, match="intersects ignore"):
++        resolve_key_and_payload(["rid", "nk", "amount"], TableEntry(schema="s", table="t"), ["rid"], ["rid", "nk"])
++
++
++def test_explicit_ignored_key_rejected_and_include_restores():
++    with pytest.raises(ValueError, match="intersects ignore"):
++        resolve_key_and_payload(["id", "amount"], TableEntry(schema="s", table="t", keys=["id"]), ["id"], ["id"])
++    entry = TableEntry(schema="s", table="t", keys=["id"], include_columns=["id"])
++    assert resolve_key_and_payload(["id", "amount"], entry, ["id"], ["id"]) == (["id"], ["amount"])
++
++
++def test_date_explicit_by_default_and_auto_ambiguity():
++    assert pick_date_column(TableEntry(schema="s", table="t"), ["created_at"]) is None
++    with pytest.raises(ValueError, match="Ambiguous"):
++        pick_date_column(TableEntry(schema="s", table="t", auto_date_column=True), ["created_at", "updated_at"])
++
++
++def test_no_payload_or_key_rejected():
++    with pytest.raises(ValueError, match="No comparable"):
++        resolve_key_and_payload(["rid"], TableEntry(schema="s", table="t"), ["rid"], ["rid"])
+diff --git a/tests/test_schema.py b/tests/test_schema.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..415d109ab220e3afebff05038650715b7b174e49
+--- /dev/null
++++ b/tests/test_schema.py
+@@ -0,0 +1,21 @@
++from dwh_compare.diff import ColumnSpec, schema_diffs
++
++
++def test_schema_checks_columns_types_nullable_and_pk():
++    integer = ColumnSpec("integer", "pg_catalog", "int4", "integer", False)
++    nullable = ColumnSpec("integer", "pg_catalog", "int4", "integer", True)
++    numeric = ColumnSpec("numeric", "pg_catalog", "numeric", "numeric(12,2)", True)
++    different_scale = ColumnSpec("numeric", "pg_catalog", "numeric", "numeric(12,3)", True)
++    src = {"id": integer, "amount": numeric, "deleted": integer, "nk": integer}
++    tgt = {"id": integer, "amount": different_scale, "extra": integer, "nk": nullable}
++    diffs = schema_diffs(src, tgt, {"id"}, ["id"], ["nk"])
++    assert {(x.kind, x.column) for x in diffs} == {
++        ("missing_in_target", "deleted"), ("missing_in_source", "extra"),
++        ("column_definition", "amount"), ("column_definition", "nk"), ("primary_key", None),
++    }
++
++
++def test_column_order_irrelevant_but_case_exact():
++    col = ColumnSpec("text", "pg_catalog", "text", "text", True)
++    assert not schema_diffs({"a": col, "b": col}, {"b": col, "a": col}, set(), [], [])
++    assert len(schema_diffs({"a": col}, {"A": col}, set(), [], [])) == 2
+diff --git a/tests/test_stringify.py b/tests/test_stringify.py
+deleted file mode 100644
+index 80161deadc705ab8c766f3c1ad4342a3d141d7b9..0000000000000000000000000000000000000000
+--- a/tests/test_stringify.py
++++ /dev/null
+@@ -1,10 +0,0 @@
+-from decimal import Decimal
+-
+-from dwh_compare.db import stringify
+-
+-
+-def test_numeric_trailing_zeros_equal():
+-    assert stringify(Decimal("123.0")) == stringify(Decimal("123.000"))
+-    assert stringify(Decimal("123.0")) == "123"
+-    assert stringify(Decimal("0.0")) == "0"
+-    assert stringify(Decimal("10.50")) == "10.5"
