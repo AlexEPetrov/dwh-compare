@@ -11,4 +11,7 @@ requires-python = ">=3.12"
 testpaths = ["tests"]
 pythonpath = ["src"]
 
-markers = ["integration: requires two PostgreSQL test databases"]
+markers = [
+    "integration: requires two PostgreSQL test databases",
+    "e2e: real CLI and YAML configuration scenarios",
+]

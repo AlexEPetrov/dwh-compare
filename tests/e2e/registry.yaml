@@ -1,0 +1,13 @@
+tables:
+  - schema: ${E2E_SCHEMA}
+    table: facts
+    keys: [nk, delivery_date]
+    date_column: delivery_date
+    label: facts
+  - schema: ${E2E_SCHEMA}
+    table: clean
+    label: clean
+  - schema: ${E2E_SCHEMA}
+    table: not_created
+    enabled: false
+    label: disabled

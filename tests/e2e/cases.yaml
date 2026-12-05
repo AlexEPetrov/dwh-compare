@@ -1,0 +1,412 @@
+# Each case materializes a real config.yaml and registry.yaml and starts a new CLI process.
+# result mappings assert the public JSON contract (not internal objects).
+cases:
+  - id: default-composite-business-key
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {mode: unique_key, key_columns: [nk, delivery_date], compared_columns: [amount, audit, currency, deleted_at, source_id], ignored_columns: [created_at, rid], source_count: 4, target_count: 4, matched: 1, values_differ: 2, missing_in_target: 1, missing_in_source: 1, column_diff_counts: {amount: 1, audit: 1, currency: 1, deleted_at: 1, source_id: 1}}
+  - id: global-ignore-replacement
+    config: {ignore_columns: []}
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {ignored_columns: [], matched: 0, values_differ: 3, column_diff_counts: {rid: 3, created_at: 2, amount: 1}}
+  - id: global-ignore-case-insensitive
+    config: {ignore_columns: [RID, CREATED_AT, AUDIT, SOURCE_ID, DELETED_AT, CURRENCY, AMOUNT]}
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {compared_columns: [], matched: 3, values_differ: 0, missing_in_target: 1, missing_in_source: 1}
+  - id: per-table-ignore-additive
+    entry: {table: facts, keys: [nk, delivery_date], ignore_columns: [AUDIT, currency, source_id, deleted_at]}
+    exit: 1
+    status: FAIL
+    result: {compared_columns: [amount], ignored_columns: [audit, created_at, currency, deleted_at, rid, source_id], values_differ: 1, matched: 2}
+  - id: include-restores-global-ignore
+    config: {ignore_columns: [rid, created_at, audit]}
+    entry: {table: facts, keys: [nk, delivery_date], include_columns: [AuDiT, CREATED_AT]}
+    exit: 1
+    status: FAIL
+    result: {compared_columns: [amount, audit, created_at, currency, deleted_at, source_id], ignored_columns: [rid], values_differ: 3, column_diff_counts: {audit: 1, created_at: 2}}
+  - id: include-restores-primary-key
+    entry: {table: facts, include_columns: [RID]}
+    exit: 1
+    status: FAIL
+    result: {mode: unique_key, key_columns: [rid], matched: 0, values_differ: 0, missing_in_target: 4, missing_in_source: 4}
+  - id: include-nonignored-column
+    entry: {table: clean, include_columns: [amount]}
+    exit: 0
+    status: PASS
+    result: {compared_columns: [amount], matched: 2}
+  - id: include-unknown-column
+    entry: {table: clean, include_columns: [typo]}
+    exit: 2
+    status: ERROR
+    result: {status: error, data_status: not_checked}
+    error_contains: Unknown include_columns
+  - id: explicit-key-in-global-ignore
+    entry: {table: facts, keys: [rid]}
+    exit: 2
+    status: ERROR
+    error_contains: Key intersects ignore
+  - id: explicit-key-in-local-ignore
+    entry: {table: facts, keys: [nk, delivery_date], ignore_columns: [NK]}
+    exit: 2
+    status: ERROR
+    error_contains: Key intersects ignore
+  - id: explicit-key-restored-by-include
+    entry: {table: facts, keys: [rid], include_columns: [rid]}
+    exit: 1
+    status: FAIL
+    result: {key_columns: [rid], missing_in_target: 4, missing_in_source: 4}
+  - id: explicit-key-absent
+    entry: {table: clean, keys: [typo]}
+    exit: 2
+    status: ERROR
+    error_contains: Key columns not found
+  - id: auto-primary-key
+    entry: {table: clean}
+    exit: 0
+    status: PASS
+    result: {mode: unique_key, key_columns: [nk], compared_columns: [amount], source_count: 2, target_count: 2, matched: 2, column_diff_counts: {amount: 0}}
+  - id: auto-ignored-primary-key
+    entry: {table: facts}
+    exit: 1
+    status: FAIL
+    result: {mode: multiset, key_columns: [], matched: 1, missing_in_target: 3, missing_in_source: 3, values_differ: 0, column_diff_counts: null}
+  - id: auto-no-primary-key
+    entry: {table: no_pk}
+    exit: 1
+    status: FAIL
+    result: {mode: multiset, key_columns: [], source_count: 4, target_count: 4, matched: 3, missing_in_target: 1, missing_in_source: 1, values_differ: 0}
+  - id: auto-partially-ignored-composite-primary-key
+    entry: {table: composite}
+    exit: 2
+    status: ERROR
+    error_contains: Key intersects ignore
+  - id: auto-fully-ignored-composite-primary-key
+    entry: {table: composite, ignore_columns: [nk]}
+    exit: 0
+    status: PASS
+    result: {mode: multiset, compared_columns: [v], matched: 2}
+  - id: auto-restored-composite-primary-key
+    entry: {table: composite, include_columns: [rid]}
+    exit: 0
+    status: PASS
+    result: {mode: unique_key, key_columns: [nk, rid], matched: 2}
+  - id: explicit-unique-primary-key
+    entry: {table: clean, mode: unique_key}
+    exit: 0
+    status: PASS
+    result: {mode: unique_key, key_columns: [nk], matched: 2}
+  - id: explicit-unique-no-primary-key
+    entry: {table: no_pk, mode: unique_key}
+    exit: 2
+    status: ERROR
+    error_contains: requires a usable key
+  - id: explicit-unique-ignored-primary-key
+    entry: {table: facts, mode: unique_key}
+    exit: 2
+    status: ERROR
+    error_contains: Key intersects ignore
+  - id: explicit-multiset-overrides-primary-key
+    entry: {table: composite, mode: multiset}
+    exit: 0
+    status: PASS
+    result: {mode: multiset, key_columns: [], compared_columns: [nk, v], matched: 2}
+  - id: explicit-unique-duplicate-business-key
+    entry: {table: no_pk, mode: unique_key, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {mode: unique_key, data_status: invalid_key, source_count: 4, target_count: 4, source_duplicate_keys: 1, target_duplicate_keys: 1, source_duplicate_rows: 1, target_duplicate_rows: 1, matched: null, duplicate_samples: [{key: {nk: a}, source_count: 2, target_count: 2}]}
+  - id: grouped-key-multiplicity
+    entry: {table: no_pk, mode: grouped_key, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {mode: grouped_key, source_count: 4, target_count: 4, matched: 3, missing_in_source: 1, missing_in_target: 1, values_differ: 0, source_duplicate_keys: 1, target_duplicate_keys: 1, column_diff_counts: null}
+  - id: grouped-composite-key
+    entry: {table: facts, mode: grouped_key, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {mode: grouped_key, matched: 1, missing_in_source: 3, missing_in_target: 3, values_differ: 0}
+  - id: nullable-business-key
+    entry: {table: nullable_key, mode: unique_key, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {matched: 1, values_differ: 1, column_diff_counts: {v: 1}}
+  - id: keys-only-valid
+    entry: {table: keys_only}
+    exit: 0
+    status: PASS
+    result: {compared_columns: [], matched: 2}
+  - id: all-columns-ignored-invalid
+    entry: {table: ignored_only}
+    exit: 2
+    status: ERROR
+    error_contains: No comparable columns remain
+  - id: empty-tables
+    entry: {table: empty}
+    exit: 0
+    status: PASS
+    result: {source_count: 0, target_count: 0, matched: 0, values_differ: 0}
+  - id: schema-quoted-identifier
+    entry: {table: quoted, keys: [BusinessKey], ignore_columns: [AUDIT]}
+    exit: 0
+    status: PASS
+    result: {key_columns: [BusinessKey], ignored_columns: [Audit], compared_columns: [Amount], matched: 1}
+  - id: schema-key-case-sensitive
+    entry: {table: quoted, keys: [businesskey]}
+    exit: 2
+    status: ERROR
+    error_contains: Key columns not found
+  - id: schema-missing-column-and-precision
+    entry: {table: schema_change}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked, matched: null}
+    schema_diffs: [[missing_in_target, audit], [column_definition, v]]
+  - id: schema-ignore-missing-column-and-precision
+    entry: {table: schema_change, ignore_columns: [audit, v]}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, compared_columns: [], matched: 1}
+  - id: schema-primary-key-diff
+    entry: {table: pk_change, mode: multiset}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked}
+    schema_diffs: [[primary_key, null]]
+  - id: unsupported-type-fails-closed
+    entry: {table: unsupported}
+    exit: 2
+    status: ERROR
+    error_contains: Unsupported type
+  - id: unsupported-type-explicit-ignore
+    entry: {table: unsupported, ignore_columns: [shape]}
+    exit: 0
+    status: PASS
+    result: {compared_columns: [], matched: 1}
+  - id: canonical-types
+    entry: {table: typed}
+    exit: 1
+    status: FAIL
+    result: {matched: 1, values_differ: 1, column_diff_counts: {n: 1, f: 1, txt: 1, j: 0, a: 1, b: 1, ts: 0}}
+    sample_fields: {a: ['{1,2}', '{2,1}'], n: ['100','10'], txt: [null, '']}
+  - id: date-explicit-business-period
+    period: '2026-10-25'
+    entry: {table: facts, keys: [nk, delivery_date], date_column: delivery_date}
+    exit: 1
+    status: FAIL
+    result: {date_column: delivery_date, matched: 0, source_count: 3, target_count: 3, values_differ: 2}
+  - id: date-inclusive-range
+    period: '2026-10-25:2026-10-26'
+    entry: {table: facts, keys: [nk, delivery_date], date_column: delivery_date}
+    exit: 1
+    status: FAIL
+    result: {source_count: 4, target_count: 4, matched: 1}
+  - id: date-unset-no-auto
+    period: '2026-10-25'
+    entry: {table: auto_date}
+    exit: 3
+    status: INCOMPLETE
+    result: {status: skipped, data_status: not_checked, source_count: null}
+  - id: date-auto-single-candidate-ignored-field
+    period: '2026-10-25'
+    entry: {table: auto_date, auto_date_column: true}
+    exit: 0
+    status: PASS
+    result: {date_column: created_at, ignored_columns: [created_at], matched: 1}
+  - id: date-auto-ambiguous
+    period: '2026-10-25'
+    entry: {table: ambiguous_date, auto_date_column: true}
+    exit: 2
+    status: ERROR
+    error_contains: Ambiguous date column
+  - id: date-explicit-precedence-over-auto
+    period: '2026-10-25'
+    entry: {table: ambiguous_date, auto_date_column: true, date_column: updated_at}
+    exit: 0
+    status: PASS
+    result: {date_column: updated_at, matched: 0}
+  - id: date-auto-no-candidate
+    period: '2026-10-25'
+    entry: {table: clean, auto_date_column: true}
+    exit: 3
+    status: INCOMPLETE
+    result: {status: skipped}
+  - id: date-explicit-missing
+    entry: {table: clean, date_column: missing}
+    period: '2026-10-25'
+    exit: 2
+    status: ERROR
+    error_contains: not found
+  - id: date-invalid-type
+    entry: {table: invalid_date, date_column: created_at}
+    period: '2026-10-25'
+    exit: 2
+    status: ERROR
+    error_contains: Invalid period column
+  - id: date-timestamptz-business-timezone
+    config: {period_timezone: Europe/Moscow}
+    period: '2026-10-25'
+    entry: {table: zoned, date_column: event_at}
+    exit: 0
+    status: PASS
+    result: {source_count: 2, target_count: 2, matched: 2}
+  - id: date-timestamptz-utc-boundary
+    period: '2026-10-25'
+    entry: {table: zoned, date_column: event_at}
+    exit: 1
+    status: FAIL
+    result: {source_count: 2, target_count: 2, matched: 1, values_differ: 1}
+  - id: where-combined-with-period-and-ignored-field
+    period: '2026-10-25'
+    entry: {table: facts, keys: [nk, delivery_date], date_column: delivery_date, where: "audit LIKE 'old%' AND nk = 'b'", ignore_columns: [audit]}
+    exit: 1
+    status: FAIL
+    result: {source_count: 1, target_count: 1, values_differ: 1}
+    sample_fields: {currency: [USD, EUR]}
+  - id: all-keeps-where
+    entry: {table: facts, keys: [nk, delivery_date], date_column: delivery_date, where: "nk = 'a' AND delivery_date = '2026-10-26'"}
+    exit: 0
+    status: PASS
+    result: {source_count: 1, target_count: 1, matched: 1}
+  - id: sample-limit-zero-counts-unchanged
+    config: {sample_limit: 0, fetch_size: 1}
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {samples: [], values_differ: 2, missing_in_source: 1, missing_in_target: 1, column_diff_counts: {amount: 1, currency: 1}}
+  - id: sample-limit-per-category
+    config: {sample_limit: 1, fetch_size: 1}
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    result: {values_differ: 2, missing_in_target: 1, missing_in_source: 1}
+    sample_counts: {values_differ: 1, missing_in_target: 1, missing_in_source: 1}
+  - id: sample-limit-unbounded
+    config: {sample_limit: null, fetch_size: 10000}
+    entry: {table: facts, keys: [nk, delivery_date]}
+    exit: 1
+    status: FAIL
+    sample_counts: {values_differ: 2, missing_in_target: 1, missing_in_source: 1}
+  - id: no-fail-on-diff
+    entry: {table: facts, keys: [nk, delivery_date]}
+    args: [--no-fail-on-diff]
+    exit: 0
+    status: FAIL
+  - id: no-fail-on-diff-does-not-suppress-error
+    entry: {table: clean, where: 'missing = 1'}
+    args: [--no-fail-on-diff]
+    exit: 2
+    status: ERROR
+  - id: no-fail-on-diff-does-not-suppress-incomplete
+    period: '2026-10-25'
+    entry: {table: clean}
+    args: [--no-fail-on-diff]
+    exit: 3
+    status: INCOMPLETE
+  - id: registry-default-disabled-table
+    exit: 1
+    status: FAIL
+    tables: [facts, clean]
+  - id: registry-select-qualified-table
+    args: [-t, '${E2E_SCHEMA}.clean']
+    exit: 0
+    status: PASS
+    tables: [clean]
+  - id: registry-select-schema-and-table
+    args: [-s, '${E2E_SCHEMA}', -t, clean]
+    exit: 0
+    status: PASS
+    tables: [clean]
+  - id: registry-list-form-and-label
+    entries: [{table: clean, label: 'Clean reference data'}]
+    registry_form: list
+    exit: 0
+    status: PASS
+    tables: ['Clean reference data']
+  - id: sql-error-isolated-and-next-table-checked
+    entries: [{table: facts, where: 'missing = 1'}, {table: clean}]
+    exit: 2
+    status: ERROR
+    table_statuses: [error, ok]
+  - id: incomplete-takes-priority-over-difference
+    entries: [{table: facts, date_column: delivery_date, keys: [nk, delivery_date]}, {table: clean}]
+    period: '2026-10-25'
+    exit: 3
+    status: INCOMPLETE
+    table_statuses: [differ, skipped]
+  - id: error-takes-priority-over-incomplete
+    entries: [{table: clean}, {table: facts, date_column: delivery_date, where: 'missing = 1'}]
+    period: '2026-10-25'
+    exit: 2
+    status: ERROR
+    table_statuses: [skipped, error]
+
+  - id: missing-global-ignore-column-is-allowed
+    config: {ignore_columns: [never_in_this_table]}
+    entry: {table: clean, ignore_columns: [also_not_present]}
+    exit: 0
+    status: PASS
+    result: {ignored_columns: [], compared_columns: [amount], matched: 2}
+  - id: include-date-as-business-payload
+    entry: {table: facts, keys: [nk, delivery_date], include_columns: [created_at], date_column: created_at}
+    period: '2026-10-26'
+    exit: 1
+    status: FAIL
+    result: {date_column: created_at, source_count: 1, target_count: 1, values_differ: 1, column_diff_counts: {created_at: 1, amount: 0}}
+    sample_fields: {created_at: ['2026-10-26 00:00:00', '2026-10-26 03:00:00']}
+  - id: auto-date-not-resolved-for-full-table
+    entry: {table: ambiguous_date, auto_date_column: true}
+    exit: 0
+    status: PASS
+    result: {date_column: null, matched: 0}
+  - id: where-restores-unique-grain
+    entry: {table: no_pk, keys: [nk], where: "nk IS DISTINCT FROM 'a'"}
+    exit: 0
+    status: PASS
+    result: {mode: unique_key, source_count: 2, target_count: 2, matched: 2, source_duplicate_keys: 0}
+  - id: environment-default-and-timeout-disabled
+    config: {statement_timeout_ms: 0}
+    unset_env: [E2E_SOURCE_SSLMODE, E2E_TARGET_SSLMODE]
+    entry: {table: clean, label: '${E2E_SCHEMA}'}
+    args: [--verbose]
+    exit: 0
+    status: PASS
+    result: {matched: 2}
+
+# No databases are needed for these negative cases: validation must stop before connect.
+invalid:
+  - {id: unknown-entry-field, entry: {table: clean, ignore_column: [amount]}, error: 'Extra inputs are not permitted'}
+  - {id: unknown-config-field, config: {fetch_sizes: 1}, error: 'Extra inputs are not permitted'}
+  - {id: empty-keys, entry: {table: clean, keys: []}, error: 'empty keys list'}
+  - {id: duplicate-keys, entry: {table: clean, keys: [nk, nk]}, error: 'duplicate names'}
+  - {id: empty-key-name, entry: {table: clean, keys: ['']}, error: 'empty or duplicate names'}
+  - {id: duplicate-ignore, entry: {table: clean, ignore_columns: [amount, amount]}, error: 'duplicate names'}
+  - {id: empty-include, entry: {table: clean, include_columns: ['']}, error: 'empty or duplicate names'}
+  - {id: conflicting-include-ignore, entry: {table: clean, ignore_columns: [Amount], include_columns: [amount]}, error: 'conflicts'}
+  - {id: multiset-with-keys, entry: {table: clean, mode: multiset, keys: [nk]}, error: 'cannot specify keys'}
+  - {id: grouped-without-keys, entry: {table: clean, mode: grouped_key}, error: 'requires explicit keys'}
+  - {id: unknown-mode, entry: {table: clean, mode: fuzzy}, error: 'mode'}
+  - {id: empty-table, entry: {table: ''}, error: 'schema and table must not be empty'}
+  - {id: empty-date-column, entry: {table: clean, date_column: ''}, error: 'date_column must not be empty'}
+  - {id: empty-where, entry: {table: clean, where: ' '}, error: 'where must not be empty'}
+  - {id: duplicate-registry-table, entries: [{table: clean}, {table: clean}], error: 'Duplicate table'}
+  - {id: duplicate-label, entries: [{table: clean, label: x}, {table: facts, label: x}], error: 'Duplicate table or report label'}
+  - {id: missing-environment-variable, entry: {table: '${E2E_UNSET_REQUIRED}'}, error: 'Required environment variable is not set'}
+  - {id: sample-limit-negative, config: {sample_limit: -1}, error: 'sample_limit'}
+  - {id: fetch-size-zero, config: {fetch_size: 0}, error: 'fetch_size'}
+  - {id: negative-timeout, config: {statement_timeout_ms: -1}, error: 'statement_timeout_ms'}
+  - {id: invalid-timezone, config: {period_timezone: Not/AZone}, error: 'IANA timezone'}
+  - {id: mixed-endpoint-config, config: {source_database: test}, error: 'not both'}
+  - {id: incomplete-endpoint, config: {target: null}, error: 'Config needs'}
+  - {id: invalid-period, period: '2026-10-26:2026-10-25', error: 'period end must be'}
+  - {id: unknown-selected-table, args: [-t, no_such_table], error: 'Unknown or disabled selected tables'}
+  - {id: disabled-selected-table, args: [-t, not_created], error: 'Unknown or disabled selected tables'}
+  - {id: unknown-selected-schema, args: [-s, no_such_schema], error: 'Unknown or disabled selected schemas'}
+  - {id: no-enabled-tables, entries: [{table: clean, enabled: false}], error: 'No enabled tables'}
+  - {id: malformed-yaml, raw_registry: 'tables: [', error: 'Invalid YAML'}
+  - {id: invalid-registry-root, raw_registry: '42', error: 'Expected mapping or list'}
+  - {id: invalid-config-root, raw_config: '[]', error: 'Expected mapping'}

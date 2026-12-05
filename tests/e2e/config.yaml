@@ -1,0 +1,21 @@
+# Real application config; credentials come from disposable test DSNs.
+source:
+  host: ${E2E_SOURCE_HOST}
+  port: ${E2E_SOURCE_PORT}
+  database: ${E2E_SOURCE_DATABASE}
+  user: ${E2E_SOURCE_USER}
+  password: ${E2E_SOURCE_PASSWORD}
+  sslmode: ${E2E_SOURCE_SSLMODE:-prefer}
+  connect_timeout: 10
+target:
+  host: ${E2E_TARGET_HOST}
+  port: ${E2E_TARGET_PORT}
+  database: ${E2E_TARGET_DATABASE}
+  user: ${E2E_TARGET_USER}
+  password: ${E2E_TARGET_PASSWORD}
+  sslmode: ${E2E_TARGET_SSLMODE:-prefer}
+  connect_timeout: 10
+fetch_size: 2
+sample_limit: 20
+statement_timeout_ms: 10000
+period_timezone: UTC

@@ -1,0 +1,12 @@
+# Alternative production configuration: one server, two independent databases.
+source: null
+target: null
+server:
+  host: ${E2E_SOURCE_HOST}
+  port: ${E2E_SOURCE_PORT}
+  user: ${E2E_SOURCE_USER}
+  password: ${E2E_SOURCE_PASSWORD}
+  sslmode: ${E2E_SOURCE_SSLMODE:-prefer}
+  connect_timeout: 10
+source_database: ${E2E_SOURCE_DATABASE}
+target_database: ${E2E_TARGET_DATABASE}

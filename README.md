@@ -120,6 +120,15 @@ docker compose -f compose.test.yaml down -v
 
 Интеграционные тесты создают и удаляют собственные временные схемы. Используйте только выделенные тестовые БД. Без двух DSN интеграционные тесты пропускаются. GitHub Actions запускает их на PostgreSQL 16.
 
+### E2E: YAML → CLI → PostgreSQL → JSON
+
+В [`tests/e2e/`](tests/e2e/README.md) находятся реальные `config.yaml`, `registry.yaml`, SQL-фикстуры и декларативная матрица `cases.yaml`. Каждый сценарий запускает штатный CLI отдельным процессом и проверяет exit code, полный JSON и summary. В GitHub Actions E2E выполняются отдельным шагом с JUnit-отчётом; обязательные PostgreSQL-проверки не могут быть тихо пропущены из-за отсутствующих DSN.
+
+```bash
+# После запуска тестовых БД и установки DSN (см. выше)
+DWH_COMPARE_REQUIRE_E2E=1 .venv/bin/python -m pytest -v -m e2e
+```
+
 ## Миграция с 0.1
 
 - Укажите `date_column` или `auto_date_column: true` для проверок за период.
