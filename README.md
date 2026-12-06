@@ -83,9 +83,55 @@ tables:
 
 ### Пример сравнения и консольного отчёта
 
-Пример на основе E2E-сценария `per-table-ignore-additive`: сравниваем объёмы (`amount`) по составному бизнес-ключу, исключая технические и прочие несущественные для этой проверки поля.
+Минимальный smoke test: сравним пять заказов в двух БД на локальном PostgreSQL. Создадим одно изменение значения и по одной отсутствующей строке с каждой стороны. Нужны PostgreSQL 13+, `psql` и `createdb`. Все команды выполняются из корня проекта.
 
-**`config/config.yaml`**
+**1. Подготовьте подключение и данные**
+
+```bash
+./setup.sh
+test -e .env || (umask 077; cp .env.example .env)
+chmod 600 .env
+```
+
+Используйте значения из [`.env.example`](.env.example) (см. [файл .env](#файл-env)): `localhost:5432`, `postgres/postgres`, `dwh_prod` и `dwh_test`. Убедитесь, что `.env` и экспортированные переменные соответствуют этим настройкам. Только для изолированного тестового сервера. Создайте **новые пустые БД** (если они уже созданы и пусты, пропустите `createdb`); не выполняйте пример на рабочих данных.
+
+```bash
+(
+set -e
+export PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres
+createdb dwh_prod
+createdb dwh_test
+
+# Одинаковая структура и данные в обеих БД (выполнить один раз).
+for db in dwh_prod dwh_test; do
+  psql -X -v ON_ERROR_STOP=1 -d "$db" <<'SQL'
+CREATE SCHEMA IF NOT EXISTS mart;
+CREATE TABLE IF NOT EXISTS mart.orders (
+    id uuid PRIMARY KEY,
+    created_at timestamptz,
+    value numeric,
+    order_nk integer
+);
+INSERT INTO mart.orders (id, created_at, order_nk, value)
+SELECT gen_random_uuid(), now(), nk, value
+FROM (VALUES (1, 100.00), (2, 200.50), (3, 300.00),
+             (4, 400.00), (5, 500.00)) AS t(nk, value);
+SQL
+done
+
+# Намеренные расхождения только в TARGET.
+psql -X -v ON_ERROR_STOP=1 -d dwh_test <<'SQL'
+UPDATE mart.orders SET value = 250 WHERE order_nk = 2;
+DELETE FROM mart.orders WHERE order_nk = 4;
+INSERT INTO mart.orders (id, created_at, order_nk, value)
+VALUES (gen_random_uuid(), now(), 6, 600);
+SQL
+)
+```
+
+**2. Конфигурация** (содержимое файлов для этого примера; не перезаписывайте свои рабочие настройки).
+
+`config/config.yaml`:
 
 ```yaml
 server:
@@ -95,48 +141,59 @@ server:
   password: ${DWH_PASSWORD}
 source_database: ${DWH_SOURCE_DB:-dwh_prod}
 target_database: ${DWH_TARGET_DB:-dwh_test}
-ignore_columns: [rid, created_at]
+ignore_columns: [id, created_at]
 ```
 
-**`config/registry.yaml`**
+`config/registry.yaml`:
 
 ```yaml
 tables:
   - schema: mart
-    table: facts
-    keys: [nk, delivery_date]
-    ignore_columns: [audit, currency, source_id, deleted_at]
+    table: orders
+    keys: [order_nk]
+    date_column: created_at
 ```
 
-Запуск с параметрами из [`.env`](#файл-env):
+UUID и время создания генерируются независимо в каждой БД, но исключены из сравнения. `order_nk` — бизнес-ключ; `value` — сравниваемое поле.
+
+**3. Запуск и сохранение артефактов**
 
 ```bash
-./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p all
+mkdir -p artifacts
+./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p all \
+  --json-out artifacts/report.json --json-summary artifacts/summary.json \
+  2>artifacts/stderr.txt | tee artifacts/stdout.txt
+rc=${PIPESTATUS[0]}
+echo "Exit code: $rc"
 ```
 
-**Консольный вывод** (сокращённый пример по данным E2E; служебные строки snapshot опущены):
+Артефакты: `artifacts/stdout.txt` (консоль), `artifacts/stderr.txt` (логи), `artifacts/report.json` (полный отчёт с примерами расхождений), `artifacts/summary.json` (сводка). Для данного теста ожидается exit code `1`; это обнаруженное различие, а не ошибка выполнения.
+
+**4. Ожидаемый консольный вывод** (сокращённый, без служебных строк snapshot):
 
 ```text
 ──────────────────────────── DWH Compare Report ────────────────────────────
 Period: full table (UTC)
 Data coverage: 1/1; ok=0 differ=1 error=0 skipped=0
-┏━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━┳━━━━━┳━━━━━┳━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━┓
-┃ Table      ┃ Status ┃ Mode       ┃ Schema ┃ Data ┃ Src ┃ Tgt ┃ Match ┃ Only src ┃ Only tgt ┃ ≠ rows ┃
-┡━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━╇━━━━━╇━━━━━╇━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━┩
-│ mart.facts │ differ │ unique_key │ pass   │ fail │   4 │   4 │     2 │        1 │        1 │      1 │
-└────────────┴────────┴────────────┴────────┴──────┴─────┴─────┴───────┴──────────┴──────────┴────────┘
-  Changed columns (all changed unique-key rows): [('amount', 1)]
-Diffs mart.facts:
-  • values_differ ×1 nk='a', delivery_date='2026-10-25'
-      amount: source='100' target='10'
-  • missing_in_target ×1 nk='c', delivery_date='2026-10-25'
-      amount: source='40' target=<absent row>
-  • missing_in_source ×1 nk='d', delivery_date='2026-10-25'
-      amount: source=<absent row> target='50'
+┏━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━┳━━━━━┳━━━━━┳━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━┓
+┃ Table       ┃ Status ┃ Mode       ┃ Schema ┃ Data ┃ Src ┃ Tgt ┃ Match ┃ Only src ┃ Only tgt ┃ ≠ rows ┃
+┡━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━╇━━━━━╇━━━━━╇━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━┩
+│ mart.orders │ differ │ unique_key │ pass   │ fail │   5 │   5 │     3 │        1 │        1 │      1 │
+└─────────────┴────────┴────────────┴────────┴──────┴─────┴─────┴───────┴──────────┴──────────┴────────┘
+  Changed columns (all changed unique-key rows): [('value', 1)]
+Diffs mart.orders:
+  • values_differ ×1 order_nk='2'
+      value: source='200.5' target='250'
+  • missing_in_target ×1 order_nk='4'
+      value: source='400' target=<absent row>
+  • missing_in_source ×1 order_nk='6'
+      value: source=<absent row> target='600'
 RESULT: FAIL
+JSON report: artifacts/report.json
+JSON summary: artifacts/summary.json
 ```
 
-Из четырёх строк на каждой стороне две совпали, одна отличается по `amount`, ещё по одной строке отсутствует на противоположной стороне. Код возврата — `1`. Фактические YAML, входные данные и вывод всех E2E-сценариев доступны в [интерактивном отчёте](https://alexepetrov.github.io/dwh-compare/index.html).
+Три заказа совпали, один изменился и по одному отсутствует на противоположной стороне. Фактические YAML, входные данные и вывод автоматизированных E2E-сценариев доступны в [интерактивном отчёте](https://alexepetrov.github.io/dwh-compare/index.html).
 
 ### Режимы
 
