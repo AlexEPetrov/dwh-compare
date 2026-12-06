@@ -6,9 +6,14 @@
 
 ```bash
 ./setup.sh
-./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p yesterday \
+# Для локального тестирования: создать .env, не перезаписывая существующий файл.
+test -e .env || (umask 077; cp .env.example .env)
+chmod 600 .env
+./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p all \
   --json-out report.json --json-summary summary.json
 ```
+
+Настройки подключения задаются в [файле `.env`](#файл-env). Перед запуском создайте тестовые БД и таблицы из реестра или укажите уже существующие. `./setup.sh` создаёт конфигурации, но не создаёт БД.
 
 Используйте учётные записи только для чтения с доступом ко всем проверяемым строкам и колонкам. Сравнение выполняется в read-only транзакциях; если row-level security скрывает строки, инструмент возвращает ошибку, а не сравнивает неполную выборку.
 
@@ -26,6 +31,28 @@ statement_timeout_ms: 300000
 ```
 
 `sample_limit` ограничивает примеры **по каждой категории** (отсутствующие на source, отсутствующие на target, изменённые строки и дубли ключей), но не итоговые счётчики. `null` — без лимита; `0` — без примеров. Статистика по полям изменённых строк с уникальным ключом рассчитывается независимо от лимита примеров. `statement_timeout_ms: 0` отключает тайм-аут SQL.
+
+### Файл .env
+
+`dwh-compare.sh` автоматически читает `.env` из корня проекта, независимо от текущего каталога. Используйте шаблон [`.env.example`](.env.example). Пример для **локального тестирования**:
+
+```dotenv
+DWH_HOST=localhost
+DWH_PORT=5432
+DWH_USER=postgres
+DWH_PASSWORD=postgres
+DWH_SOURCE_DB=dwh_prod
+DWH_TARGET_DB=dwh_test
+```
+
+В `config/config.yaml` используются ссылки `${DWH_HOST}`, `${DWH_PORT}`, `${DWH_USER}`, `${DWH_PASSWORD}`, `${DWH_SOURCE_DB}`, `${DWH_TARGET_DB}` (с допустимыми значениями по умолчанию, как в [config.example.yaml](config/config.example.yaml)). Параметры можно переопределить непосредственно при запуске:
+
+```bash
+DWH_TARGET_DB=dwh_test2 ./dwh-compare.sh run \
+  -c config/config.yaml -r config/registry.yaml -p all
+```
+
+Приоритет: уже заданные переменные окружения → `.env` → значения по умолчанию в YAML. `.env` не выполняется как shell-скрипт; поддерживаются комментарии и кавычки, а значения не интерполируются. Файл необязателен и исключён из Git. При прямом вызове `python -m dwh_compare` автоматическая загрузка не выполняется. После обновления существующей установки повторите `./setup.sh` для установки `python-dotenv`. Пароль `postgres` и суперпользователь подходят только для изолированного тестового PostgreSQL; для реального DWH используйте read-only роль и собственные секреты.
 
 ### Реестр
 
@@ -62,11 +89,12 @@ tables:
 
 ```yaml
 server:
-  host: localhost
-  user: readonly
+  host: ${DWH_HOST:-localhost}
+  port: ${DWH_PORT:-5432}
+  user: ${DWH_USER:-readonly}
   password: ${DWH_PASSWORD}
-source_database: dwh_prod
-target_database: dwh_test
+source_database: ${DWH_SOURCE_DB:-dwh_prod}
+target_database: ${DWH_TARGET_DB:-dwh_test}
 ignore_columns: [rid, created_at]
 ```
 
@@ -79,6 +107,8 @@ tables:
     keys: [nk, delivery_date]
     ignore_columns: [audit, currency, source_id, deleted_at]
 ```
+
+Запуск с параметрами из [`.env`](#файл-env):
 
 ```bash
 ./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p all

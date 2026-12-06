@@ -11,5 +11,19 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+# Read dotenv as data (not as executable Bash). Explicit environment wins.
+if [[ -f "$ROOT/.env" ]]; then
+  exec .venv/bin/python -c '
+import os
+import sys
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    sys.exit("Missing python-dotenv — run ./setup.sh again")
+load_dotenv(dotenv_path=sys.argv[1], override=False, interpolate=False)
+os.execv(sys.executable, [sys.executable, "-m", "dwh_compare", *sys.argv[2:]])
+' "$ROOT/.env" "$@"
+fi
+
 exec .venv/bin/python -m dwh_compare "$@"
 
