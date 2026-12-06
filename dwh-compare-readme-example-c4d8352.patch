@@ -1,0 +1,62 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,58 @@
+ Все поля, кроме исключённых, сравниваются автоматически. `include_columns` отменяет глобальные исключения для конкретной таблицы; это не allowlist. Имена объектов, ключей и дат — точные PostgreSQL identifiers, ignore/include — без учёта регистра. `where` — доверенный SQL-предикат разработчика, одинаковый для обеих сторон; он должен быть детерминированным и не зависеть от времени или случайных значений.
++
++### Пример сравнения и консольного отчёта
++
++Пример на основе E2E-сценария `per-table-ignore-additive`: сравниваем объёмы (`amount`) по составному бизнес-ключу, исключая технические и прочие несущественные для этой проверки поля.
++
++**`config/config.yaml`**
++
++```yaml
++server:
++  host: localhost
++  user: readonly
++  password: ${DWH_PASSWORD}
++source_database: dwh_prod
++target_database: dwh_test
++ignore_columns: [rid, created_at]
++```
++
++**`config/registry.yaml`**
++
++```yaml
++tables:
++  - schema: mart
++    table: facts
++    keys: [nk, delivery_date]
++    ignore_columns: [audit, currency, source_id, deleted_at]
++```
++
++```bash
++./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p all
++```
++
++**Консольный вывод** (сокращённый пример по данным E2E; служебные строки snapshot опущены):
++
++```text
++──────────────────────────── DWH Compare Report ────────────────────────────
++Period: full table (UTC)
++Data coverage: 1/1; ok=0 differ=1 error=0 skipped=0
++┏━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━┳━━━━━┳━━━━━┳━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━┓
++┃ Table      ┃ Status ┃ Mode       ┃ Schema ┃ Data ┃ Src ┃ Tgt ┃ Match ┃ Only src ┃ Only tgt ┃ ≠ rows ┃
++┡━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━╇━━━━━╇━━━━━╇━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━┩
++│ mart.facts │ differ │ unique_key │ pass   │ fail │   4 │   4 │     2 │        1 │        1 │      1 │
++└────────────┴────────┴────────────┴────────┴──────┴─────┴─────┴───────┴──────────┴──────────┴────────┘
++  Changed columns (all changed unique-key rows): [('amount', 1)]
++Diffs mart.facts:
++  • values_differ ×1 nk='a', delivery_date='2026-10-25'
++      amount: source='100' target='10'
++  • missing_in_target ×1 nk='c', delivery_date='2026-10-25'
++      amount: source='40' target=<absent row>
++  • missing_in_source ×1 nk='d', delivery_date='2026-10-25'
++      amount: source=<absent row> target='50'
++RESULT: FAIL
++```
++
++Из четырёх строк на каждой стороне две совпали, одна отличается по `amount`, ещё по одной строке отсутствует на противоположной стороне. Код возврата — `1`. Фактические YAML, входные данные и вывод всех E2E-сценариев доступны в [интерактивном отчёте](https://alexepetrov.github.io/dwh-compare/index.html).
+ 
+ ### Режимы
+ 
