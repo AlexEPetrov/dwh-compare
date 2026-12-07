@@ -59,6 +59,15 @@ def test_offline_navigation_filter_and_save(tmp_path, monkeypatch):
     monkeypatch.setattr("dwh_compare.tui.app.execute_comparison", forbidden)
     app = CompareApp(report=_report(_different(), _ok()))
     path = tmp_path / "copy.json"
+    screenshot_dir = Path(os.environ.get("DWH_COMPARE_TUI_SCREENSHOT_DIR") or
+                          os.environ.get("DWH_COMPARE_E2E_ARTIFACTS") or tmp_path)
+
+    def capture(filename):
+        # Exercise actual Textual export on every run, with synthetic fixtures only.
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        screenshot = Path(app.save_screenshot(filename=filename, path=str(screenshot_dir)))
+        assert screenshot.is_file()
+        assert "<svg" in screenshot.read_text(encoding="utf-8")
 
     async def check():
         async with app.run_test(size=(150, 45)) as pilot:
@@ -66,6 +75,9 @@ def test_offline_navigation_filter_and_save(tmp_path, monkeypatch):
             tables = app.query_one("#tables", DataTable)
             assert tables.row_count == 2
             tables.focus()
+            await pilot.pause()
+            assert app.query_one("#tabs", TabbedContent).active == "overview-tab"
+            capture("tui-overview.svg")
             await pilot.press("enter")
             await pilot.pause()
             assert app.query_one("#tabs", TabbedContent).active == "diff-tab"
@@ -73,14 +85,7 @@ def test_offline_navigation_filter_and_save(tmp_path, monkeypatch):
             cells = app.query_one("#cells", DataTable)
             assert cells.row_count == 2
             assert [str(v) for v in cells.get_row_at(1)] == ["value", "200.5", "250"]
-            # Capture the real Textual screen, only with synthetic fixture data.
-            screenshot_dir = os.environ.get("DWH_COMPARE_TUI_SCREENSHOT_DIR") or os.environ.get(
-                "DWH_COMPARE_E2E_ARTIFACTS")
-            if screenshot_dir:
-                folder = Path(screenshot_dir)
-                folder.mkdir(parents=True, exist_ok=True)
-                screenshot = app.save_screenshot(filename="tui.svg", path=str(folder))
-                assert Path(screenshot).is_file()
+            capture("tui-diff.svg")
             app.action_filter_problems()
             await pilot.pause()
             assert tables.row_count == 1
@@ -179,5 +184,45 @@ def test_queued_ui_events_after_shutdown_are_ignored():
         app.on_data_table_row_highlighted(event)
         app.on_run_update(RunUpdate(app.generation, "log", "late worker message"))
         app._focus_samples()
+
+    asyncio.run(check())
+
+
+def test_empty_and_stale_row_events():
+    """Live startup, empty diff lists and filtering must tolerate invalid rows."""
+    entries = [TableEntry(schema="mart", table="orders"),
+               TableEntry(schema="mart", table="customers")]
+    app = CompareApp(config=_config(), entries=entries, period="all")
+
+    async def check():
+        async with app.run_test(size=(150, 45)) as pilot:
+            await pilot.pause()
+            tables = app.query_one("#tables", DataTable)
+            samples = app.query_one("#samples", DataTable)
+            assert tables.row_count == 2 and samples.row_count == 0
+            # Reproduce the exact event from Textual, including its absent key.
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(samples, -1, None))
+            app.on_data_table_row_selected(DataTable.RowSelected(samples, -1, None))
+            assert app.focus_name == "mart.orders"
+            stale_key = next(iter(tables.rows))
+            filter_input = app.query_one("#filter", Input)
+            filter_input.value = "no-matching-table"
+            await pilot.pause()
+            assert tables.row_count == 0 and app.focus_name is None
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(tables, -1, None))
+            app.on_data_table_row_selected(DataTable.RowSelected(tables, -1, None))
+            filter_input.value = "customers"
+            await pilot.pause()
+            assert tables.row_count == 1 and app.focus_name == "mart.customers"
+            # Same cursor index as before filtering, but a different row key.
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(tables, 0, stale_key))
+            app.on_data_table_row_selected(DataTable.RowSelected(tables, 0, stale_key))
+            assert app.focus_name == "mart.customers"
+            assert app.query_one("#tabs", TabbedContent).active == "overview-tab"
+            tables.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query_one("#tabs", TabbedContent).active == "diff-tab"
+            assert samples.row_count == 0
 
     asyncio.run(check())

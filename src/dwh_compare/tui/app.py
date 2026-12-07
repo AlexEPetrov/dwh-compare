@@ -313,14 +313,24 @@ class CompareApp(App):
         self.ui_ready = False
         self.stop_requested.set()
 
-    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        # Textual may deliver queued row events while closing the screen.
-        # App._shutdown sets is_running=False before removing its children.
+    def _current_row_key(self, event: DataTable.RowHighlighted | DataTable.RowSelected) -> str | None:
+        # Empty tables can emit RowHighlighted(-1, None) in Textual 1.0.
+        # Queued events may also refer to rows removed by a filter or refresh.
         if not self.is_running or not self.ui_ready or self.rebuilding:
+            return None
+        table, row, key = event.data_table, event.cursor_row, event.row_key
+        if table.id not in {"tables", "samples"}:
+            return None
+        if key is None or key.value is None or not 0 <= row < table.row_count:
+            return None
+        if row != table.cursor_row or key not in table.rows or table.get_row_index(key) != row:
+            return None
+        return key.value
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        key = self._current_row_key(event)
+        if key is None:
             return
-        if event.cursor_row != event.data_table.cursor_row:
-            return
-        key = str(event.row_key.value)
         if event.data_table.id == "tables" and key in self._visible_names():
             if key != self.focus_name:
                 self.focus_name = key
@@ -329,12 +339,19 @@ class CompareApp(App):
             self._show_sample(key)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if not self.is_running or not self.ui_ready or self.rebuilding:
+        key = self._current_row_key(event)
+        if key is None:
             return
         if event.data_table.id == "tables":
+            if key not in self._visible_names():
+                return
+            if key != self.focus_name:
+                self.focus_name = key
+                self._show_details()
             self.query_one("#tabs", TabbedContent).active = "diff-tab"
             self.call_after_refresh(self._focus_samples)
         elif event.data_table.id == "samples":
+            self._show_sample(key)
             self.query_one("#cells", DataTable).focus()
 
     def _focus_samples(self) -> None:

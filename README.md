@@ -34,7 +34,11 @@ chmod 600 .env
 
 Выберите период и таблицы, нажмите **Run**. Слева — таблицы и статусы; справа — Overview, Diffs, Schema, Scope, Logs. Enter открывает детализацию, Space выбирает таблицу, F фильтрует проблемы, R запускает сравнение, Q завершает работу. Интерфейс работает в обычном терминале и по SSH; рекомендуемый размер — от 120 × 35.
 
-[Руководство TUI и скриншот](docs/tui.md) · [Снимок из CI](https://github.com/AlexEPetrov/dwh-compare/actions) (файл `tui.svg` в архиве `e2e-results` после запуска с поддержкой снимков).
+![DWH Compare — Overview](https://alexepetrov.github.io/dwh-compare/tui-overview.svg)
+
+*Реальный экран Textual на синтетических данных; обновляется автоматически при публикации GitHub Pages из `main`.*
+
+[Руководство TUI и детализация расхождений](docs/tui.md) · [Снимки конкретного запуска CI](https://github.com/AlexEPetrov/dwh-compare/actions) (архив `e2e-results`).
 
 ## Минимальный реестр
 
