@@ -6,7 +6,7 @@ from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from time import monotonic
-from typing import Sequence
+from typing import Callable, Sequence
 
 from psycopg2.extensions import connection as PgConnection
 
@@ -134,11 +134,24 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
 
 
 def run_comparison(source_conn: PgConnection, target_conn: PgConnection, tables: Sequence[TableEntry],
-                   config: AppConfig, period: Period | None) -> RunReport:
+                   config: AppConfig, period: Period | None, *,
+                   on_start: Callable[[TableEntry], None] | None = None,
+                   on_result: Callable[[TableResult], None] | None = None,
+                   should_stop: Callable[[], bool] | None = None) -> RunReport:
+    """One snapshot pair per run; optional observers receive completed results."""
     report = RunReport(started_at=datetime.now(timezone.utc), period=period,
                        period_timezone=config.period_timezone,
                        source_snapshot=snapshot_info(source_conn), target_snapshot=snapshot_info(target_conn))
     for entry in tables:
-        report.results.append(compare_table(source_conn, target_conn, entry, config, period))
+        if should_stop is not None and should_stop():
+            result = TableResult(table=entry.display_name, status="skipped",
+                                 error="Cancelled before table comparison", where=entry.where)
+        else:
+            if on_start is not None:
+                on_start(entry)
+            result = compare_table(source_conn, target_conn, entry, config, period)
+        report.results.append(result)
+        if on_result is not None:
+            on_result(result)
     report.finished_at = datetime.now(timezone.utc)
     return report
