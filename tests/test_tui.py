@@ -186,3 +186,43 @@ def test_queued_ui_events_after_shutdown_are_ignored():
         app._focus_samples()
 
     asyncio.run(check())
+
+
+def test_empty_and_stale_row_events():
+    """Live startup, empty diff lists and filtering must tolerate invalid rows."""
+    entries = [TableEntry(schema="mart", table="orders"),
+               TableEntry(schema="mart", table="customers")]
+    app = CompareApp(config=_config(), entries=entries, period="all")
+
+    async def check():
+        async with app.run_test(size=(150, 45)) as pilot:
+            await pilot.pause()
+            tables = app.query_one("#tables", DataTable)
+            samples = app.query_one("#samples", DataTable)
+            assert tables.row_count == 2 and samples.row_count == 0
+            # Reproduce the exact event from Textual, including its absent key.
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(samples, -1, None))
+            app.on_data_table_row_selected(DataTable.RowSelected(samples, -1, None))
+            assert app.focus_name == "mart.orders"
+            stale_key = next(iter(tables.rows))
+            filter_input = app.query_one("#filter", Input)
+            filter_input.value = "no-matching-table"
+            await pilot.pause()
+            assert tables.row_count == 0 and app.focus_name is None
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(tables, -1, None))
+            app.on_data_table_row_selected(DataTable.RowSelected(tables, -1, None))
+            filter_input.value = "customers"
+            await pilot.pause()
+            assert tables.row_count == 1 and app.focus_name == "mart.customers"
+            # Same cursor index as before filtering, but a different row key.
+            app.on_data_table_row_highlighted(DataTable.RowHighlighted(tables, 0, stale_key))
+            app.on_data_table_row_selected(DataTable.RowSelected(tables, 0, stale_key))
+            assert app.focus_name == "mart.customers"
+            assert app.query_one("#tabs", TabbedContent).active == "overview-tab"
+            tables.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query_one("#tabs", TabbedContent).active == "diff-tab"
+            assert samples.row_count == 0
+
+    asyncio.run(check())
