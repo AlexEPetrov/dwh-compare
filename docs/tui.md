@@ -46,7 +46,9 @@ TUI-тесты (headless, без PostgreSQL):
 
 ## Скриншот
 
-Скриншот создаётся самим Textual в headless-тесте, а не рисуется вручную. Используются только синтетические данные теста, PostgreSQL не требуется.
+![DWH Compare — Diffs, SOURCE / TARGET](https://alexepetrov.github.io/dwh-compare/tui-diff.svg)
+
+Снимки Overview и Diffs создаются самим Textual в headless-тесте, а не рисуются вручную. Используются только синтетические данные теста, PostgreSQL не требуется.
 
 ```bash
 .venv/bin/python -m pip install pytest
@@ -54,4 +56,6 @@ DWH_COMPARE_TUI_SCREENSHOT_DIR=docs .venv/bin/python -m pytest -q \
   tests/test_tui.py::test_offline_navigation_filter_and_save
 ```
 
-Файл `docs/tui.svg` можно открыть в браузере или добавить в Git и встроить в README. Для GitHub Actions переменная `DWH_COMPARE_E2E_ARTIFACTS` уже задана: снимок `tui.svg` автоматически попадает в архив `e2e-results` соответствующего [запуска CI](https://github.com/AlexEPetrov/dwh-compare/actions). В `index.html` архива появится ссылка **TUI screenshot (synthetic data)**. После публикации отчёта с `main` эта ссылка будет доступна и в [GitHub Pages](https://alexepetrov.github.io/dwh-compare/index.html). До успешного запуска CI снимок может отсутствовать.
+Локально создаются `docs/tui-overview.svg` и `docs/tui-diff.svg`. В GitHub Actions переменная `DWH_COMPARE_E2E_ARTIFACTS` уже задана: оба снимка автоматически попадают в архив `e2e-results` соответствующего [запуска CI](https://github.com/AlexEPetrov/dwh-compare/actions), а `index.html` содержит ссылки на них.
+
+После публикации отчёта с `main` (при включённой переменной репозитория `E2E_PAGES_ENABLED=true`) снимки доступны по постоянным URL: [Overview](https://alexepetrov.github.io/dwh-compare/tui-overview.svg) и [Diffs](https://alexepetrov.github.io/dwh-compare/tui-diff.svg). README и эта страница используют эти URL; коммитить SVG не требуется. До первой публикации с новой версией снимки могут отсутствовать. Для просмотра состояния отдельной ветки или конкретного коммита скачайте архив соответствующего запуска.
