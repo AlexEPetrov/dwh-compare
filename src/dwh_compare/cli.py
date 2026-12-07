@@ -109,6 +109,46 @@ def run_cmd(
     sys.exit(report.exit_code(fail_on_diff))
 
 
+@main.command("tui")
+@click.option("--config", "-c", "config_path", default="config/config.yaml",
+              show_default=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--registry", "-r", "registry_path", default="config/registry.yaml",
+              show_default=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--period", "-p", default="yesterday", show_default=True)
+@click.option("--table", "-t", "tables", multiple=True)
+@click.option("--schema", "-s", "schemas", multiple=True)
+@click.option("--json-out", type=click.Path(dir_okay=False), default=None)
+@click.option("--json-summary", type=click.Path(dir_okay=False), default=None)
+def tui_cmd(config_path, registry_path, period, tables, schemas, json_out, json_summary):
+    """Choose tables and compare interactively in the terminal."""
+    from dwh_compare.tui.app import CompareApp
+    from dwh_compare.tui.session import parse_period
+    try:
+        config = load_config(config_path)
+        selected = load_registry(registry_path).enabled_tables(
+            only=list(tables) or None, schemas=list(schemas) or None)
+        parse_period(period, config.period_timezone)
+        if not selected:
+            raise ValueError("No enabled tables matched the selection")
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    CompareApp(config=config, entries=selected, period=period,
+               json_out=json_out, json_summary=json_summary).run()
+
+
+@main.command("view")
+@click.argument("report_path", type=click.Path(exists=True, dir_okay=False))
+def view_cmd(report_path):
+    """Browse a saved full JSON report offline (no database connections)."""
+    from dwh_compare.tui.app import CompareApp
+    from dwh_compare.tui.session import read_report
+    try:
+        report = read_report(report_path)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    CompareApp(report=report).run()
+
+
 @main.command("list-tables")
 @click.option(
     "--registry",
