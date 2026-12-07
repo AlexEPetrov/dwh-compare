@@ -309,8 +309,14 @@ class CompareApp(App):
                 cells.add_row(Text(c.column), Text("<absent row>" if d.status == "missing_in_source" else _value(c.source), style="red"),
                               Text("<absent row>" if d.status == "missing_in_target" else _value(c.target), style="green"))
 
+    def on_unmount(self) -> None:
+        self.ui_ready = False
+        self.stop_requested.set()
+
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if not self.ui_ready or self.rebuilding:
+        # Textual may deliver queued row events while closing the screen.
+        # App._shutdown sets is_running=False before removing its children.
+        if not self.is_running or not self.ui_ready or self.rebuilding:
             return
         if event.cursor_row != event.data_table.cursor_row:
             return
@@ -323,17 +329,25 @@ class CompareApp(App):
             self._show_sample(key)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if not self.is_running or not self.ui_ready or self.rebuilding:
+            return
         if event.data_table.id == "tables":
             self.query_one("#tabs", TabbedContent).active = "diff-tab"
-            self.call_after_refresh(self.query_one("#samples", DataTable).focus)
+            self.call_after_refresh(self._focus_samples)
         elif event.data_table.id == "samples":
             self.query_one("#cells", DataTable).focus()
 
+    def _focus_samples(self) -> None:
+        if self.is_running and self.ui_ready:
+            self.query_one("#samples", DataTable).focus()
+
     def on_input_changed(self, event: Input.Changed) -> None:
-        if self.ui_ready and event.input.id == "filter":
+        if self.is_running and self.ui_ready and event.input.id == "filter":
             self._refresh_tables()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if not self.is_running or not self.ui_ready:
+            return
         actions = {"run": self.action_run_selected, "rerun": self._rerun_row, "toggle": self._toggle,
                    "stop": self.action_stop_run, "problems": self.action_filter_problems,
                    "save": self.action_save_report}
@@ -436,7 +450,7 @@ class CompareApp(App):
         send(*outcome)
 
     def on_run_update(self, event: RunUpdate) -> None:
-        if event.generation != self.generation:
+        if not self.is_running or not self.ui_ready or event.generation != self.generation:
             return
         kind, value = event.kind, event.value
         if kind == "log":

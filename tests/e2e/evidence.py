@@ -412,7 +412,10 @@ def render(base: Path) -> None:
                     f"{escape(title)}</a></td><td class='badge {escape(status)}'>{escape(status.upper())}</td>"
                     f"<td>{escape(' · '.join(summaries) or '—')}</td><td>{data.get('duration', 0):.3f}s</td></tr>")
     count_text = " · ".join(f"{n} {name}" for name, n in sorted(counts.items())) or "No scenarios captured"
-    links = "<a href='e2e-results.xml'>JUnit XML</a>" if (base / "e2e-results.xml").exists() else ""
+    links = " · ".join(label for filename, label in (
+        ("e2e-results.xml", "<a href='e2e-results.xml'>JUnit XML</a>"),
+        ("tui.svg", "<a href='tui.svg'>TUI screenshot (synthetic data)</a>"),
+    ) if (base / filename).is_file())
     body = ("<h1>DWH Compare · E2E evidence</h1>" + provenance +
             "<p>Actual CLI input and output from synthetic PostgreSQL fixtures. pytest PASS and application FAIL are different: expected differences are valid tests. Passwords are redacted.</p>"
             f"<h2>{len(rows)} scenarios · {escape(count_text)}</h2><nav>{links}</nav><p>Fixture SQL: {fixture_links}</p>"

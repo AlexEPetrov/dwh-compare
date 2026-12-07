@@ -1,5 +1,6 @@
 """Offline browsing, worker events, navigation and cancellation (no PostgreSQL)."""
 import asyncio
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
@@ -9,7 +10,7 @@ from textual.widgets import DataTable, Input, TabbedContent
 
 from dwh_compare.models import AppConfig, ColumnDiff, RowDiff, RunReport, TableEntry, TableResult
 from dwh_compare.report import write_json, write_json_summary
-from dwh_compare.tui.app import CompareApp
+from dwh_compare.tui.app import CompareApp, RunUpdate
 from dwh_compare.tui.session import read_report
 
 
@@ -72,6 +73,14 @@ def test_offline_navigation_filter_and_save(tmp_path, monkeypatch):
             cells = app.query_one("#cells", DataTable)
             assert cells.row_count == 2
             assert [str(v) for v in cells.get_row_at(1)] == ["value", "200.5", "250"]
+            # Capture the real Textual screen, only with synthetic fixture data.
+            screenshot_dir = os.environ.get("DWH_COMPARE_TUI_SCREENSHOT_DIR") or os.environ.get(
+                "DWH_COMPARE_E2E_ARTIFACTS")
+            if screenshot_dir:
+                folder = Path(screenshot_dir)
+                folder.mkdir(parents=True, exist_ok=True)
+                screenshot = app.save_screenshot(filename="tui.svg", path=str(folder))
+                assert Path(screenshot).is_file()
             app.action_filter_problems()
             await pilot.pause()
             assert tables.row_count == 1
@@ -152,3 +161,23 @@ def test_engine_observers_and_cooperative_stop(monkeypatch):
     assert [r.status for r in received] == ["ok", "skipped"]
     assert report.status == "INCOMPLETE"
     assert report.finished_at is not None
+
+
+def test_queued_ui_events_after_shutdown_are_ignored():
+    """A real queued highlight used to query #filter after screen teardown."""
+    app = CompareApp(report=_report(_different(), _ok()))
+
+    async def check():
+        async with app.run_test(size=(150, 45)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#tables", DataTable)
+            event = DataTable.RowHighlighted(table, table.cursor_row, next(iter(table.rows)))
+        assert not app.is_running
+        # Keep the mount flag true to reproduce the interval in _shutdown
+        # before the app itself receives Unmount, after children are gone.
+        app.ui_ready = True
+        app.on_data_table_row_highlighted(event)
+        app.on_run_update(RunUpdate(app.generation, "log", "late worker message"))
+        app._focus_samples()
+
+    asyncio.run(check())
