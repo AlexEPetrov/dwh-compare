@@ -14,6 +14,7 @@ from psycopg2.extensions import connection as PgConnection
 
 from dwh_compare.diff import ColumnSpec, Pair, Index, build_index
 from dwh_compare.models import DatabaseConfig, Period, TableEntry
+from dwh_compare.type_policy import describe_types, scalar_base
 
 
 @contextmanager
@@ -70,7 +71,7 @@ def table_ident(entry: TableEntry) -> sql.Composed:
 def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, ColumnSpec]:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
-            SELECT i.column_name, i.data_type, i.udt_schema, i.udt_name,
+            SELECT i.column_name, a.atttypid AS type_oid, i.data_type, i.udt_schema, i.udt_name,
                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
                    (i.is_nullable = 'YES') AS nullable,
                    i.domain_schema, i.domain_name, i.collation_schema, i.collation_name
@@ -82,8 +83,14 @@ def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, Column
               AND a.attnum > 0 AND NOT a.attisdropped
             ORDER BY i.ordinal_position
             """, (entry.schema_name, entry.table))
-        result = {r["column_name"]: ColumnSpec(**{k: v for k, v in r.items() if k != "column_name"})
-                  for r in cur.fetchall()}
+        rows = cur.fetchall()
+        definitions = _type_definitions(cur, sorted({r["type_oid"] for r in rows}))
+        result = {
+            r["column_name"]: ColumnSpec(
+                **{k: v for k, v in r.items() if k not in {"column_name", "type_oid"}},
+                type_definition=definitions[r["type_oid"]],
+            ) for r in rows
+        }
         # information_schema can hide individual columns if the account lacks privileges.
         cur.execute("""
             SELECT a.attname FROM pg_catalog.pg_attribute a
@@ -96,6 +103,46 @@ def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, Column
             raise ValueError(f"Insufficient column visibility for {entry.full_name}: "
                              f"{sorted(physical - set(result))}")
         return result
+
+
+def _type_definitions(cur, oids: list[int]) -> dict[int, dict[str, Any]]:
+    if not oids:
+        return {}
+    # Walk only true arrays (not arbitrary types with typelem) and domain bases.
+    # Catalog metadata is fetched once per table, not once per column or row.
+    cur.execute("""
+        WITH RECURSIVE reachable(oid) AS (
+            SELECT unnest(%s::oid[])
+            UNION
+            SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END
+            FROM reachable r
+            JOIN pg_catalog.pg_type t ON t.oid = r.oid
+            LEFT JOIN pg_catalog.pg_type el ON el.oid = t.typelem
+            WHERE t.typtype = 'd' OR (t.typtype = 'b' AND el.typarray = t.oid)
+        )
+        SELECT t.oid, n.nspname::text AS schema, t.typname::text AS name,
+               CASE WHEN t.typtype = 'b' AND el.typarray = t.oid
+                    THEN 'a' ELSE t.typtype::text END AS kind,
+               CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END AS child_oid,
+               t.typtypmod AS typmod, t.typnotnull AS not_null,
+               ARRAY(SELECT e.enumlabel::text FROM pg_catalog.pg_enum e
+                     WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) AS labels,
+               COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                           'name', c.conname::text,
+                           'definition', pg_catalog.pg_get_constraintdef(c.oid, false),
+                           'validated', c.convalidated) ORDER BY c.conname::text COLLATE "C")
+                         FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid),
+                        '[]'::jsonb) AS constraints,
+               CASE WHEN co.oid IS NOT NULL THEN jsonb_build_array(cn.nspname::text, co.collname::text)
+                    ELSE NULL END AS collation
+        FROM reachable r
+        JOIN pg_catalog.pg_type t ON t.oid = r.oid
+        JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+        LEFT JOIN pg_catalog.pg_type el ON el.oid = t.typelem
+        LEFT JOIN pg_catalog.pg_collation co ON co.oid = t.typcollation
+        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
+        """, (oids,))
+    return describe_types(cur.fetchall())
 
 
 def list_primary_key(conn: PgConnection, entry: TableEntry) -> list[str]:
@@ -112,25 +159,6 @@ def list_primary_key(conn: PgConnection, entry: TableEntry) -> list[str]:
             ORDER BY k.ord
             """, (entry.schema_name, entry.table))
         return [r[0] for r in cur.fetchall()]
-
-
-# Fail closed for extension/custom types with potentially non-injective output functions.
-# Standard scalar types below have a stable lossless textual representation under our settings.
-_SUPPORTED = frozenset({
-    "bool", "int2", "int4", "int8", "numeric", "float4", "float8", "text", "varchar", "bpchar",
-    "date", "timestamp", "timestamptz", "time", "timetz", "interval", "uuid", "bytea",
-    "json", "jsonb", "inet", "cidr", "macaddr", "macaddr8", "bit", "varbit", "oid", "name",
-})
-
-
-def validate_types(specs: dict[str, ColumnSpec], columns: Sequence[str]) -> None:
-    for col in columns:
-        spec = specs[col]
-        # Arrays of supported base types use exact PostgreSQL array text, including bounds.
-        base = spec.udt_name.removeprefix("_") if spec.data_type == "ARRAY" else spec.udt_name
-        if spec.udt_schema != "pg_catalog" or base not in _SUPPORTED:
-            raise ValueError(f"Unsupported type for {col}: {spec.formatted_type}; explicitly ignore "
-                             "it or add a tested canonicalization policy")
 
 
 def build_where(entry: TableEntry, period: Period | None, date_column: str | None,
@@ -159,11 +187,15 @@ def build_where(entry: TableEntry, period: Period | None, date_column: str | Non
 
 def _col_text_expr(col: str, spec: ColumnSpec) -> sql.Composable:
     ident = sql.Identifier(col)
-    if spec.data_type == "numeric":
+    # information_schema exposes a domain's base type, but nested domain
+    # chains are resolved explicitly from pg_type. Arrays retain exact text.
+    base = scalar_base(spec.type_definition) if spec.type_definition else None
+    scalar = base["name"] if base and base["kind"] == "b" and base["schema"] == "pg_catalog" else None
+    if scalar == "numeric" or (base is None and spec.data_type == "numeric"):
         # Strip zeros ONLY from a fractional part. NULL remains a real SQL NULL.
         return sql.SQL("CASE WHEN strpos({c}::text, '.') > 0 THEN "
                        "rtrim(rtrim({c}::text, '0'), '.') ELSE {c}::text END").format(c=ident)
-    if spec.data_type in {"real", "double precision"}:
+    if scalar in {"float4", "float8"} or (base is None and spec.data_type in {"real", "double precision"}):
         return sql.SQL("CASE WHEN {c} = 0 THEN '0' ELSE {c}::text END").format(c=ident)
     return sql.SQL("{}::text").format(ident)
 

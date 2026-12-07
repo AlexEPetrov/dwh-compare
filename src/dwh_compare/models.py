@@ -308,6 +308,8 @@ class TableResult(BaseModel):
     compared_columns: list[str] = Field(default_factory=list)
     key_columns: list[str] = Field(default_factory=list)
     ignored_columns: list[str] = Field(default_factory=list)
+    skipped_columns: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     date_column: str | None = None
     where: str | None = None
     duration_seconds: float | None = None

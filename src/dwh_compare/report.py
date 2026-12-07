@@ -41,6 +41,8 @@ def print_report(report: RunReport) -> None:
                                                 r.missing_in_target, r.missing_in_source, r.values_differ)))
     console.print(overview)
     for r in report.results:
+        for warning in r.warnings:
+            console.print(f"WARNING {r.table}: {warning}", markup=False, style="yellow")
         if r.error:
             console.print(f"{r.status.upper()} {r.table}: {r.error}", markup=False)
         for item in r.schema_diffs:

@@ -12,11 +12,11 @@ from psycopg2.extensions import connection as PgConnection
 
 from dwh_compare.db import (
     fetch_payloads, list_column_specs, list_primary_key, load_index, snapshot_info,
-    table_savepoint, validate_types,
+    table_savepoint,
 )
 from dwh_compare.diff import compare_indexes, pick_date_column, resolve_key_and_payload, row_diff
-from dwh_compare.diff import schema_diffs
-from dwh_compare.models import AppConfig, Period, RunReport, TableEntry, TableResult
+from dwh_compare.diff import schema_diffs, unsupported_columns
+from dwh_compare.models import DEFAULT_DATE_CANDIDATES, AppConfig, Period, RunReport, TableEntry, TableResult
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +50,31 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
     tgt_pk = list_primary_key(target_conn, entry)
     ignored = entry.effective_ignore(config.ignore_columns)
     result.ignored_columns = sorted(c for c in source.keys() | target.keys() if c.lower() in ignored)
+    raw_keys = [] if entry.mode == "multiset" else (entry.keys if entry.keys is not None else src_pk)
+    # An entirely ignored automatic PK already falls back to multiset; do not
+    # treat it as required. Never remove part of a key due to type support.
+    active_keys = list(raw_keys)
+    if entry.mode == "auto" and entry.keys is None and all(k.lower() in ignored for k in raw_keys):
+        active_keys = []
     required = list(entry.keys or [])
     if entry.date_column:
         required.append(entry.date_column)
-    result.schema_diffs = schema_diffs(source, target, ignored, src_pk, tgt_pk, required)
+    active_date = entry.date_column if period is not None else None
+    if period is not None and not active_date and entry.auto_date_column:
+        candidates = [c for c in DEFAULT_DATE_CANDIDATES if c in source]
+        if len(candidates) == 1:
+            active_date = candidates[0]
+    type_required = set(active_keys) | ({active_date} if active_date else set())
+    skipped = unsupported_columns(source, target, ignored, type_required)
+    result.skipped_columns = sorted(skipped)
+    result.warnings = list(skipped.values())
+    for warning in result.warnings:
+        logger.warning("%s: %s", entry.full_name, warning)
+    # Unsupported payload is omitted symmetrically, including its schema
+    # definition. Supported columns and PK definitions are still checked.
+    checked_source = {c: spec for c, spec in source.items() if c not in skipped}
+    checked_target = {c: spec for c, spec in target.items() if c not in skipped}
+    result.schema_diffs = schema_diffs(checked_source, checked_target, ignored, src_pk, tgt_pk, required)
     result.schema_status = "fail" if result.schema_diffs else "pass"
     if result.schema_diffs:
         result.status = "differ"
@@ -64,8 +85,19 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
     missing_includes = {c.lower() for c in entry.include_columns} - {c.lower() for c in source}
     if missing_includes:
         raise ValueError(f"Unknown include_columns: {sorted(missing_includes)}")
-    raw_keys = [] if entry.mode == "multiset" else (entry.keys if entry.keys is not None else src_pk)
+    blocked = sorted(type_required & skipped.keys())
+    if blocked:
+        result.status = "skipped"
+        result.key_columns = active_keys
+        result.date_column = active_date
+        result.error = f"Unsupported required key or period column(s): {blocked}; cannot compare without changing scope"
+        return
+    if skipped and not active_keys and not any(c.lower() not in ignored and c not in skipped for c in source):
+        result.status = "skipped"
+        result.error = "No comparable columns remain after skipping unsupported types"
+        return
     keys, payload = resolve_key_and_payload(list(source), entry, config.ignore_columns, raw_keys)
+    payload = [c for c in payload if c not in skipped]
     date_col = pick_date_column(entry, list(source)) if period is not None or entry.date_column else None
     result.mode = entry.mode if entry.mode != "auto" else ("unique_key" if keys else "multiset")
     result.key_columns = keys
@@ -75,10 +107,8 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
         result.status = "skipped"
         result.error = "No explicit date column (set date_column, opt in to auto_date_column, or use -p all)"
         return
-    if date_col and (date_col not in target or source[date_col] != target[date_col]):
+    if date_col and date_col not in skipped and (date_col not in target or source[date_col] != target[date_col]):
         raise ValueError(f"Incompatible date column on source/target: {date_col}")
-    validate_types(source, [*keys, *payload])
-    validate_types(target, [*keys, *payload])
     logger.info("Comparing %s mode=%s keys=%s payload=%d date=%s", entry.full_name, result.mode,
                 keys, len(payload), date_col)
     def args(specs):

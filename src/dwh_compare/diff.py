@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
+from dwh_compare.type_policy import supported_type
 from dwh_compare.models import (
     DEFAULT_DATE_CANDIDATES, DuplicateKey, RowDiff, SchemaDiff, TableEntry, TableResult,
 )
@@ -26,9 +27,26 @@ class ColumnSpec:
     domain_name: str | None = None
     collation_schema: str | None = None
     collation_name: str | None = None
+    type_definition: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return vars(self).copy()
+
+
+def unsupported_columns(source: dict[str, ColumnSpec], target: dict[str, ColumnSpec],
+                        ignored: set[str], required: set[str]) -> dict[str, str]:
+    """Skip an unsupported field on both sides, never by case-folding its identifier."""
+    result = {}
+    for col in sorted(source.keys() | target.keys()):
+        if col.lower() in ignored and col not in required:
+            continue
+        bad = [f"{side}={spec.formatted_type}" for side, specs in
+               (("source", source), ("target", target))
+               if (spec := specs.get(col)) is not None and
+               (spec.type_definition is None or not supported_type(spec.type_definition))]
+        if bad:
+            result[col] = f"Unsupported type for {col}: {', '.join(bad)}; column skipped"
+    return result
 
 
 def schema_diffs(source: dict[str, ColumnSpec], target: dict[str, ColumnSpec],

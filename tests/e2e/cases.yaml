@@ -177,16 +177,40 @@ cases:
     status: FAIL
     result: {schema_status: fail, data_status: not_checked}
     schema_diffs: [[primary_key, null]]
-  - id: unsupported-type-fails-closed
+  - id: unsupported-type-warns-and-compares-key
     entry: {table: unsupported}
-    exit: 2
-    status: ERROR
-    error_contains: Unsupported type
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, matched: 1, compared_columns: [], skipped_columns: [shape], warnings: ['Unsupported type for shape: source=point, target=point; column skipped']}
+  - id: unsupported-type-other-fields-still-compared
+    entry: {table: mixed_types}
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, data_status: fail, matched: 1, values_differ: 1, compared_columns: [amount], skipped_columns: [shape], column_diff_counts: {amount: 1}, warnings: ['Unsupported type for shape: source=point; column skipped']}
+    sample_fields: {amount: ['10', '11']}
+  - id: unsupported-type-required-key
+    entry: {table: mixed_types, keys: [nk, shape]}
+    exit: 3
+    status: INCOMPLETE
+    result: {status: skipped, data_status: not_checked, skipped_columns: [shape], matched: null}
+    error_contains: Unsupported required key
+  - id: unsupported-type-required-date
+    entry: {table: mixed_types, date_column: shape}
+    period: '2026-10-25'
+    exit: 3
+    status: INCOMPLETE
+    result: {status: skipped, data_status: not_checked, skipped_columns: [shape]}
+  - id: unsupported-type-no-comparable-columns
+    entry: {table: only_unsupported, mode: multiset}
+    exit: 3
+    status: INCOMPLETE
+    result: {status: skipped, data_status: not_checked, skipped_columns: [shape], matched: null}
+    error_contains: No comparable columns remain
   - id: unsupported-type-explicit-ignore
     entry: {table: unsupported, ignore_columns: [shape]}
     exit: 0
     status: PASS
-    result: {compared_columns: [], matched: 1}
+    result: {compared_columns: [], matched: 1, skipped_columns: [], warnings: []}
   - id: canonical-types
     entry: {table: typed}
     exit: 1
@@ -376,6 +400,40 @@ cases:
     exit: 0
     status: PASS
     result: {matched: 2}
+
+  - id: user-defined-enum-and-domain-values
+    entry: {table: custom_types}
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, data_status: fail, matched: 2, values_differ: 1, column_diff_counts: {aggregation_type: 1, amount: 0, choice: 1, choices: 1, amounts: 1}}
+    sample_fields: {aggregation_type: [sum, avg], choice: [avg, sum], choices: ['{sum,avg}', '{avg,sum}'], amounts: ['{10,20}', '{10,21}']}
+  - id: user-defined-enum-as-key
+    entry: {table: enum_key}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, mode: unique_key, key_columns: [aggregation_type], matched: 2}
+  - id: user-defined-enum-definition-diff
+    entry: {table: enum_definition}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked}
+    schema_diffs: [[column_definition, v]]
+  - id: user-defined-enum-definition-ignored
+    entry: {table: enum_definition, ignore_columns: [v]}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, matched: 1}
+  - id: user-defined-domain-definition-diff
+    entry: {table: domain_definition}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked}
+    schema_diffs: [[column_definition, v]]
+  - id: user-defined-domain-of-unsupported-type
+    entry: {table: domain_unsupported}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, matched: 1, skipped_columns: [v], compared_columns: []}
 
 # No databases are needed for these negative cases: validation must stop before connect.
 invalid:

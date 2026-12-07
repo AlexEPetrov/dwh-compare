@@ -17,3 +17,12 @@ INSERT INTO __SCHEMA__.schema_change VALUES ('a', 1.20);
 ALTER TABLE __SCHEMA__.pk_change ADD PRIMARY KEY (v);
 INSERT INTO __SCHEMA__.pk_change VALUES ('a','x');
 INSERT INTO __SCHEMA__.quoted VALUES ('a','new',10.0);
+INSERT INTO __SCHEMA__.custom_types VALUES
+ ('a','sum',100,'sum','{sum,NULL,"NULL"}','{10.00,20}'),
+ ('b','avg',10,'sum','{avg,sum}','{10,21}'),
+ ('c',NULL,NULL,NULL,NULL,NULL);
+ALTER TYPE __SCHEMA__.different_enum ADD VALUE 'middle' BEFORE 'last';
+ALTER DOMAIN __SCHEMA__.different_domain DROP CONSTRAINT domain_check;
+ALTER DOMAIN __SCHEMA__.different_domain ADD CONSTRAINT domain_check CHECK (VALUE > 0);
+ALTER TABLE __SCHEMA__.mixed_types ALTER COLUMN shape TYPE text USING shape::text;
+UPDATE __SCHEMA__.mixed_types SET amount=11, shape='changed' WHERE nk=1;

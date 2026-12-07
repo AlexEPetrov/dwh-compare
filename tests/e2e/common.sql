@@ -26,3 +26,28 @@ CREATE TABLE __SCHEMA__.quoted ("BusinessKey" text PRIMARY KEY, "Audit" text, "A
 CREATE TABLE __SCHEMA__.unsupported (nk text PRIMARY KEY, shape point);
 INSERT INTO __SCHEMA__.unsupported VALUES ('a', point(1,2));
 CREATE TABLE __SCHEMA__.empty (nk text PRIMARY KEY, v text);
+-- User-defined types must compare independently of database-local OIDs.
+CREATE TYPE __SCHEMA__.ent_types AS ENUM ('sum', 'avg', 'NULL');
+CREATE DOMAIN __SCHEMA__.amount_domain AS numeric CHECK (VALUE >= 0);
+CREATE DOMAIN __SCHEMA__.nested_amount AS __SCHEMA__.amount_domain;
+CREATE DOMAIN __SCHEMA__.enum_domain AS __SCHEMA__.ent_types;
+CREATE TABLE __SCHEMA__.custom_types (
+    nk text PRIMARY KEY, aggregation_type __SCHEMA__.ent_types,
+    amount __SCHEMA__.nested_amount, choice __SCHEMA__.enum_domain,
+    choices __SCHEMA__.ent_types[], amounts __SCHEMA__.amount_domain[]
+);
+CREATE TABLE __SCHEMA__.enum_key (aggregation_type __SCHEMA__.ent_types PRIMARY KEY, v text);
+INSERT INTO __SCHEMA__.enum_key VALUES ('sum','same'), ('NULL','literal');
+CREATE TYPE __SCHEMA__.different_enum AS ENUM ('first', 'last');
+CREATE TABLE __SCHEMA__.enum_definition (nk integer PRIMARY KEY, v __SCHEMA__.different_enum);
+INSERT INTO __SCHEMA__.enum_definition VALUES (1,'first');
+CREATE DOMAIN __SCHEMA__.different_domain AS numeric CONSTRAINT domain_check CHECK (VALUE >= 0);
+CREATE TABLE __SCHEMA__.domain_definition (nk integer PRIMARY KEY, v __SCHEMA__.different_domain);
+INSERT INTO __SCHEMA__.domain_definition VALUES (1,10);
+CREATE DOMAIN __SCHEMA__.unsupported_domain AS point;
+CREATE TABLE __SCHEMA__.domain_unsupported (nk integer PRIMARY KEY, v __SCHEMA__.unsupported_domain);
+INSERT INTO __SCHEMA__.domain_unsupported VALUES (1,point(1,2));
+CREATE TABLE __SCHEMA__.mixed_types (nk integer PRIMARY KEY, amount numeric, shape point);
+INSERT INTO __SCHEMA__.mixed_types VALUES (1,10,point(1,2)), (2,20,point(3,4));
+CREATE TABLE __SCHEMA__.only_unsupported (shape point);
+INSERT INTO __SCHEMA__.only_unsupported VALUES (point(1,2));

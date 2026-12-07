@@ -15,3 +15,7 @@ INSERT INTO __SCHEMA__.schema_change VALUES ('a', 1.20, 'old');
 ALTER TABLE __SCHEMA__.pk_change ADD PRIMARY KEY (nk);
 INSERT INTO __SCHEMA__.pk_change VALUES ('a','x');
 INSERT INTO __SCHEMA__.quoted VALUES ('a','old',10);
+INSERT INTO __SCHEMA__.custom_types VALUES
+ ('a','sum',100.00,'sum','{sum,NULL,"NULL"}','{10.00,20}'),
+ ('b','sum',10.00,'avg','{sum,avg}','{10,20}'),
+ ('c',NULL,NULL,NULL,NULL,NULL);
