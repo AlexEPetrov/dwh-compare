@@ -19,7 +19,7 @@ chmod 600 .env
 
 ```bash
 ./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -p yesterday \
-  --json-out report.json --json-summary summary.json
+  --json-out report.json --json-summary summary.json --html-out report.html
 ```
 
 `-p all` — все записи, `-p YYYY-MM-DD` — один день, `-p YYYY-MM-DD:YYYY-MM-DD` — диапазон. `-t mart.orders` — только указанная таблица. Используйте read-only роль с доступом ко всем проверяемым строкам и колонкам.
@@ -39,6 +39,16 @@ chmod 600 .env
 *Реальный экран Textual на синтетических данных; обновляется автоматически при публикации GitHub Pages из `main`.*
 
 [Руководство TUI и детализация расхождений](docs/tui.md) · [Снимки конкретного запуска CI](https://github.com/AlexEPetrov/dwh-compare/actions) (архив `e2e-results`).
+
+### HTML — отчёт для браузера
+
+Откройте `report.html` после запуска CLI, нажмите **Export HTML** в TUI или преобразуйте сохранённый полный JSON без повторного сравнения:
+
+```bash
+./dwh-compare.sh report report.json --html-out report.html
+```
+
+Автономный отчёт содержит сводку, фильтры, сортировку, SOURCE/TARGET и детализацию полей. Печать в PDF — из браузера. [Руководство HTML](docs/html-report.md) · [Пример отчёта (синтетические данные)](https://alexepetrov.github.io/dwh-compare/comparison-report.html).
 
 ## Минимальный реестр
 
@@ -71,6 +81,7 @@ tables:
 |---|---|
 | [Быстрый старт](docs/quickstart.md) | Тестовые БД, SQL, YAML, запуск, пример вывода, JSON |
 | [Конфигурация](docs/configuration.md) | `.env`, подключения, реестр, исключения, ключи и режимы |
+| [HTML](docs/html-report.md) | Автономный отчёт, экспорт, печать в PDF |
 | [TUI](docs/tui.md) | Навигация, детализация, повторный запуск, экспорт, скриншот |
 | [Семантика сравнения](docs/comparison.md) | Типы, хеши, периоды, snapshots, статусы, ограничения |
 | [Тестирование проекта](docs/testing.md) | Unit, PostgreSQL, E2E, headless TUI |

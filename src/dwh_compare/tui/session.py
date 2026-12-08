@@ -1,14 +1,13 @@
 """TUI session helpers, independent of the terminal framework."""
 from __future__ import annotations
 
-import json
 from datetime import datetime
-from pathlib import Path
 from threading import Event
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from dwh_compare.models import AppConfig, Period, RunReport, TableEntry, TableResult
+from dwh_compare.report import read_report  # Re-export for offline viewer consumers.
 
 
 def parse_period(value: str, timezone: str) -> Period | None:
@@ -20,19 +19,6 @@ def period_label(period: Period | None) -> str:
     if period is None:
         return "all"
     return str(period.start) if period.start == period.end else f"{period.start}:{period.end}"
-
-
-def read_report(path: str | Path) -> RunReport:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
-        raise ValueError("Expected a full DWH Compare JSON report")
-    if any(not isinstance(item, dict) or "samples" not in item or "duplicate_samples" not in item
-           for item in raw["results"]):
-        raise ValueError("A full report is required (use --json-out, not --json-summary)")
-    report = RunReport.model_validate(raw)
-    if len({r.table for r in report.results}) != len(report.results):
-        raise ValueError("Report contains duplicate table labels")
-    return report
 
 
 def execute_comparison(config: AppConfig, entries: Sequence[TableEntry], period: Period | None,
