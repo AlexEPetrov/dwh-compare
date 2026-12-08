@@ -196,3 +196,88 @@ def test_timestamptz_period_uses_configured_calendar(pair):
     r = pair.run(pair.entry(date_column="d"), period=Period(start=date(2026,10,25),end=date(2026,10,25)),
                  period_timezone="Europe/Moscow").results[0]
     assert r.status == "ok" and r.matched == 1
+
+
+def test_named_target_view_same_database_and_shared_snapshot(pair):
+    from dwh_compare.db import connect_pair
+    from dwh_compare.comparator import run_comparison
+    from dwh_compare.tui.session import execute_comparison
+    from threading import Event
+
+    pair.execute(0, "CREATE TABLE {schema}.base (nk text, d date, active boolean, v integer)")
+    pair.execute(0, "INSERT INTO {schema}.base VALUES ('changed','2026-10-25',true,10), "
+                 "('same','2026-10-25',true,20), ('outside','2026-10-24',true,30), "
+                 "('inactive','2026-10-25',false,40)")
+    pair.execute(0, "CREATE VIEW {schema}.old_view AS SELECT nk,d,active,v FROM {schema}.base")
+    pair.execute(0, 'CREATE VIEW {schema}."New View" AS SELECT nk,d,active, '
+                 "CASE WHEN nk <> 'same' THEN v+1 ELSE v END AS v FROM {schema}.base")
+    source = pair.config().source_db
+    cfg = AppConfig(source=source, target=source, sample_limit=10)
+    entry = pair.entry('old_view', target_table='New View', keys=['nk'], date_column='d',
+                       where='active', label='View regression')
+    period = Period.parse('2026-10-25')
+    bad = pair.entry('old_view', target_table='missing_view', keys=['nk'])
+    broken = pair.entry('old_view', target_table='New View', keys=['nk'], date_column='d',
+                        where='bad_column > 0', label='Invalid filter')
+
+    with connect_pair(cfg) as (src, tgt):
+        assert src is tgt
+        # A concurrent commit after the snapshot is established must not affect either scan.
+        with src.cursor() as cur:
+            cur.execute('SELECT txid_current_snapshot()')
+        pair.execute(0, "UPDATE {schema}.base SET v=100 WHERE nk='changed'")
+        report = run_comparison(src, tgt, [bad, broken, entry], cfg, period)
+    assert report.shared_snapshot is True
+    assert report.source_snapshot == report.target_snapshot
+    assert [r.status for r in report.results] == ['error', 'error', 'differ']
+    assert 'missing_view' in report.results[0].error and 'target' in report.results[0].error
+    r = report.results[-1]
+    assert r.table == 'View regression'
+    assert r.source_object == entry.full_name and r.target_object == entry.target_full_name
+    assert (r.source_count, r.target_count, r.matched, r.values_differ) == (2, 2, 1, 1)
+    assert (r.missing_in_source, r.missing_in_target) == (0, 0)
+    assert r.column_diff_counts['v'] == 1
+    assert r.samples[0].key == {'nk': 'changed'}
+    assert [(c.column, c.source, c.target) for c in r.samples[0].columns] == [('v', '10', '11')]
+    # TUI uses the same connection policy; a new run sees the new values.
+    fresh = execute_comparison(cfg, [entry], period, Event(), lambda _: None, lambda _: None)
+    assert fresh.shared_snapshot is True
+    assert [(c.source, c.target) for c in fresh.results[0].samples[0].columns] == [('100', '101')]
+
+
+def test_target_schema_and_table_in_different_databases(pair):
+    from dwh_compare.db import connect_pair
+    from dwh_compare.comparator import run_comparison
+    from click.testing import CliRunner
+    from dwh_compare.cli import main
+    import json
+
+    pair.execute(0, "CREATE VIEW {schema}.old_view AS SELECT 'a'::text AS nk, 10 AS v")
+    pair.execute(1, "CREATE SCHEMA {schema}_target")
+    try:
+        pair.execute(1, "CREATE VIEW {schema}_target.new_view AS SELECT 'a'::text AS nk, 11 AS v")
+        entry = pair.entry('old_view', target_schema=pair.entry().schema_name + '_target',
+                           target_table='new_view', keys=['nk'])
+        cfg = pair.config()
+        with connect_pair(cfg) as (src, tgt):
+            assert src is not tgt
+            report = run_comparison(src, tgt, [entry], cfg, None)
+        assert report.shared_snapshot is False
+        r = report.results[0]
+        assert (r.values_differ, r.missing_in_source, r.missing_in_target) == (1, 0, 0)
+        assert [(c.column, c.source, c.target) for c in r.samples[0].columns] == [('v', '10', '11')]
+        # Exercise the public CLI, JSON and HTML using the real views.
+        runner = CliRunner()
+        with runner.isolated_filesystem():
+            from pathlib import Path
+            Path('config.yaml').write_text(cfg.model_dump_json(exclude_none=True), encoding='utf-8')
+            Path('registry.yaml').write_text(json.dumps({'tables': [entry.model_dump(by_alias=True)]}), encoding='utf-8')
+            invocation = runner.invoke(main, ['run', '-c', 'config.yaml', '-r', 'registry.yaml', '-p', 'all',
+                '--json-out', 'result.json', '--html-out', 'result.html'])
+            assert invocation.exit_code == 1, invocation.output
+            output = json.loads(Path('result.json').read_text())
+            assert output['results'][0]['target_object'] == entry.target_full_name
+            assert output['results'][0]['values_differ'] == 1
+            assert entry.target_full_name in Path('result.html').read_text()
+    finally:
+        pair.execute(1, 'DROP SCHEMA {schema}_target CASCADE')

@@ -151,7 +151,7 @@ def test_cli_offline_export_and_run(tmp_path, monkeypatch):
     write_json_summary(report, summary)
     def forbidden(*args, **kwargs):
         pytest.fail("Offline report must not connect to a database")
-    monkeypatch.setattr(cli, "connect", forbidden)
+    monkeypatch.setattr(cli, "connect_pair", forbidden)
     runner = CliRunner()
     result = runner.invoke(cli.main, ["report", str(full), "--html-out", str(html)])
     assert result.exit_code == 0, result.output
@@ -163,7 +163,7 @@ def test_cli_offline_export_and_run(tmp_path, monkeypatch):
     config, registry = tmp_path / "config.yaml", tmp_path / "registry.yaml"
     config.write_text("server: {user: readonly}\nsource_database: prod\ntarget_database: test\n")
     registry.write_text("tables: [{schema: mart, table: orders}]\n")
-    monkeypatch.setattr(cli, "connect", lambda *_: nullcontext(object()))
+    monkeypatch.setattr(cli, "connect_pair", lambda *_: nullcontext((object(), object())))
     monkeypatch.setattr(cli, "run_comparison", lambda *_: report)
     result = runner.invoke(cli.main, ["run", "-c", str(config), "-r", str(registry), "-p", "all",
                                      "--json-out", str(full), "--html-out", str(html)])

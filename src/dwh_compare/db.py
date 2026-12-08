@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Iterator, Sequence
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -13,7 +13,7 @@ import psycopg2.sql as sql
 from psycopg2.extensions import connection as PgConnection
 
 from dwh_compare.diff import ColumnSpec, Pair, Index, build_index
-from dwh_compare.models import DatabaseConfig, Period, TableEntry
+from dwh_compare.models import AppConfig, DatabaseConfig, Period, TableEntry
 from dwh_compare.type_policy import describe_types, scalar_base
 
 
@@ -35,6 +35,19 @@ def connect(cfg: DatabaseConfig, statement_timeout_ms: int = 300_000) -> Iterato
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def connect_pair(config: AppConfig) -> Iterator[tuple[PgConnection, PgConnection]]:
+    """Reuse one read-only transaction only for identical connection settings.
+
+    Different roles or endpoints must not silently share a session.
+    """
+    with ExitStack() as stack:
+        source = stack.enter_context(connect(config.source_db, config.statement_timeout_ms))
+        target = source if config.source_db == config.target_db else stack.enter_context(
+            connect(config.target_db, config.statement_timeout_ms))
+        yield source, target
 
 
 def snapshot_info(conn: PgConnection) -> dict[str, str]:

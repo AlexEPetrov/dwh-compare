@@ -76,3 +76,56 @@ tables:
 | `multiset` | Нет ключа; сравнивается мультимножество всех включённых колонок, включая кратность одинаковых строк |
 
 Ключ никогда не сокращается. Если часть автоматического PK исключена, требуется явное решение: другой полный ключ, `include_columns` или `mode: multiset`. Явный ключ с исключённой колонкой — ошибка. `NULL` в ключе сравнивается как отдельное значение; повтор того же ключа (включая NULL) считается дублем в `unique_key`.
+
+## Разные объекты SOURCE и TARGET (в том числе две VIEW в одной БД)
+
+`schema` и `table` задают объект SOURCE. Необязательные `target_schema` и
+`target_table` независимо переопределяют имена TARGET; отсутствующие поля
+наследуются от SOURCE. Это точные идентификаторы PostgreSQL (не SQL-фрагменты).
+
+```yaml
+# config/registry.yaml
+tables:
+  - schema: mart
+    table: v_orders_old
+    target_schema: mart
+    target_table: v_orders_new
+    keys: [order_nk]
+    date_column: created_at
+    label: Orders regression
+```
+
+Для одной БД укажите одинаковые настройки подключения (в общей конфигурации —
+одинаковые `source_database` и `target_database`). Например:
+
+```yaml
+# config/config.yaml
+server:
+  host: ${DWH_HOST:-localhost}
+  user: ${DWH_USER:-readonly}
+  password: ${DWH_PASSWORD}
+source_database: dwh
+target_database: dwh
+```
+
+```bash
+./dwh-compare.sh tui -p all -t 'Orders regression'
+./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml \
+  -p all -t mart.v_orders_old --json-out report.json --html-out report.html
+```
+
+При полностью одинаковых настройках подключения CLI и TUI используют одну
+read-only транзакцию `REPEATABLE READ` на весь запуск. При разных настройках,
+в том числе при разных ролях в одной БД, snapshots остаются независимыми.
+JSON фиксирует `shared_snapshot`; старый отчёт без этого поля имеет неизвестный
+режим snapshot. Сравниваются результаты VIEW, не их SQL-определения. VIEW должны
+быть детерминированными, с совместимой схемой колонок. Политика сравнения
+(ключи, дата, фильтр, исключения, проверка PK) одинаковая для обеих сторон.
+Для VIEW без PK явно задайте `keys`, если нужен diff по полям.
+
+Один SOURCE можно сравнивать с разными TARGET; дубликаты одной пары и дубликаты
+отчётных имён запрещены. По умолчанию отчётное имя — `source → target` при
+разных именах объектов, иначе прежнее `schema.table`; `label` переопределяет
+его. `-t` выбирает по имени SOURCE или отчётному имени (`label`), `-s` — по
+схеме SOURCE. В JSON, HTML и TUI сохраняются физические имена обеих сторон.
+Материализованные VIEW эта доработка не добавляет.

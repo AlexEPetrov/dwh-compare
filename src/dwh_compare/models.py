@@ -131,6 +131,8 @@ class TableEntry(StrictModel):
 
     schema_name: str = Field(alias="schema")
     table: str
+    target_schema: str | None = None
+    target_table: str | None = None
     enabled: bool = True
     # Optional override; by default PK is taken from Postgres
     keys: list[str] | None = None
@@ -148,6 +150,10 @@ class TableEntry(StrictModel):
     def validate_entry(self) -> TableEntry:
         if not self.schema_name.strip() or not self.table.strip():
             raise ValueError("schema and table must not be empty")
+        for name in ("target_schema", "target_table"):
+            value = getattr(self, name)
+            if value is not None and not value.strip():
+                raise ValueError(f"{name} must not be empty")
         if self.date_column is not None and not self.date_column.strip():
             raise ValueError("date_column must not be empty")
         if self.where is not None and not self.where.strip():
@@ -171,8 +177,29 @@ class TableEntry(StrictModel):
         return f"{self.schema_name}.{self.table}"
 
     @property
+    def target_full_name(self) -> str:
+        return f"{self.target_schema or self.schema_name}.{self.target_table or self.table}"
+
+    def for_target(self) -> TableEntry:
+        """Resolve the physical target; comparison policy stays identical."""
+        return self.model_copy(update={
+            "schema_name": self.target_schema or self.schema_name,
+            "table": self.target_table or self.table,
+            "target_schema": None, "target_table": None,
+        })
+
+    @property
     def display_name(self) -> str:
-        return self.label or self.full_name
+        if self.label:
+            return self.label
+        if self.full_name != self.target_full_name:
+            return f"{self.full_name} → {self.target_full_name}"
+        return self.full_name
+
+    @property
+    def selection_names(self) -> set[str]:
+        # Preserve source-name selection; allow exact pair label for multiple targets.
+        return {name.lower() for name in (self.full_name, self.table, self.display_name)}
 
     def effective_ignore(self, global_ignore: list[str]) -> set[str]:
         return (
@@ -185,7 +212,8 @@ class Registry(StrictModel):
 
     @model_validator(mode="after")
     def unique_tables(self) -> Registry:
-        names = [t.full_name for t in self.tables]
+        names = [(t.schema_name, t.table, t.target_schema or t.schema_name,
+                  t.target_table or t.table) for t in self.tables]
         labels = [t.display_name for t in self.tables]
         if len(names) != len(set(names)) or len(labels) != len(set(labels)):
             raise ValueError("Duplicate table or report label in registry")
@@ -205,13 +233,13 @@ class Registry(StrictModel):
             result = [t for t in result if t.schema_name.lower() in schema_set]
         if only:
             names = {n.lower() for n in only}
-            unknown = names - {name.lower() for t in result for name in (t.full_name, t.table)}
+            unknown = names - {name for t in result for name in t.selection_names}
             if unknown:
                 raise ValueError(f"Unknown or disabled selected tables: {', '.join(sorted(unknown))}")
             result = [
                 t
                 for t in result
-                if t.full_name.lower() in names or t.table.lower() in names
+                if t.selection_names & names
             ]
         return result
 
@@ -286,6 +314,9 @@ class DuplicateKey(BaseModel):
 
 class TableResult(BaseModel):
     table: str
+    # Optional for reports saved before target overrides were introduced.
+    source_object: str | None = None
+    target_object: str | None = None
     status: Literal["ok", "differ", "error", "skipped"]
     mode: str | None = None
     schema_status: Literal["pass", "fail", "not_checked"] = "not_checked"
@@ -326,6 +357,7 @@ class RunReport(BaseModel):
     period_timezone: str = "UTC"
     source_snapshot: dict[str, str] | None = None
     target_snapshot: dict[str, str] | None = None
+    shared_snapshot: bool | None = None
     results: list[TableResult] = Field(default_factory=list)
 
     @computed_field

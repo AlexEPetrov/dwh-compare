@@ -29,6 +29,8 @@ def print_report(report: RunReport) -> None:
         if snap:
             console.print(f"{label}: {snap['database']} snapshot={snap['snapshot']} "
                           f"at {snap['transaction_time']}", markup=False)
+    if report.shared_snapshot is True:
+        console.print("SOURCE and TARGET share one read-only snapshot.", markup=False)
     overview = Table(show_header=True, header_style="bold")
     for name in ("Table", "Status", "Mode", "Schema", "Data"):
         overview.add_column(name)
@@ -41,6 +43,8 @@ def print_report(report: RunReport) -> None:
                                                 r.missing_in_target, r.missing_in_source, r.values_differ)))
     console.print(overview)
     for r in report.results:
+        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
+            console.print(f"{r.table}: SOURCE {r.source_object} → TARGET {r.target_object}", markup=False)
         for warning in r.warnings:
             console.print(f"WARNING {r.table}: {warning}", markup=False, style="yellow")
         if r.error:

@@ -96,6 +96,7 @@ def _detail(result: TableResult, i: int) -> str:
     status = _STATUS[result.status]
     problem = result.status != "ok" or bool(result.warnings)
     summary = _dl((
+        ("SOURCE object", _metric(result.source_object)), ("TARGET object", _metric(result.target_object)),
         ("Mode", _metric(result.mode)), ("Schema", _text(result.schema_status)),
         ("Data", _text(result.data_status)), ("Duration (s)", _metric(result.duration_seconds)),
         ("SOURCE rows", _metric(result.source_count)), ("TARGET rows", _metric(result.target_count)),
@@ -203,7 +204,10 @@ def render_html(report: RunReport) -> str:
     rows = []
     for i, r in enumerate(report.results, 1):
         problem = r.status != 'ok' or bool(r.warnings)
-        cells = (f'<a href="#table-{i}">{_text(r.table)}</a>' + (' <span title="Warnings">!</span>' if r.warnings else ''),
+        object_names = ''
+        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
+            object_names = f'<div class="muted">SOURCE: {_text(r.source_object)}<br>TARGET: {_text(r.target_object)}</div>'
+        cells = (f'<a href="#table-{i}">{_text(r.table)}</a>' + object_names + (' <span title="Warnings">!</span>' if r.warnings else ''),
                  _badge(_STATUS[r.status]), _text(r.schema_status), _text(r.data_status),
                  *(_metric(n) for n in (r.source_count, r.target_count, r.matched, r.values_differ, r.missing_in_target, r.missing_in_source)))
         rows.append(f'<tr data-detail="table-{i}" data-problem="{str(problem).lower()}">' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
@@ -216,7 +220,9 @@ def render_html(report: RunReport) -> str:
             '<header><h1>DWH Compare — Comparison Report</h1><p>Overall result: ' + _badge(report.status) + '</p>' + info +
             '<div class="cards">' + cards + '</div>' + snapshots +
             '<p class="muted">Exact comparison results. PASS with skipped columns covers only the checked columns. '
-            'SOURCE and TARGET have separate database snapshots. Logs are not included in the saved report.</p></header>'
+            + ('SOURCE and TARGET share one read-only database snapshot. ' if report.shared_snapshot is True else
+               'SOURCE and TARGET have separate database snapshots. ' if report.shared_snapshot is False else
+               'Snapshot sharing was not recorded. ') + 'Logs are not included in the saved report.</p></header>'
             '<section class="panel"><h2>Tables</h2><div class="toolbar">'
             '<label>Find table <input id="search" type="search" placeholder="Schema or table name"></label>'
             '<label><input type="checkbox" id="problems"> Problems only</label><span id="visible" aria-live="polite"></span>'
