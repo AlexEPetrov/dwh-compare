@@ -26,9 +26,8 @@ def execute_comparison(config: AppConfig, entries: Sequence[TableEntry], period:
                        on_result: Callable[[TableResult], None]) -> RunReport:
     # Import lazily so the saved report viewer never opens connections.
     from dwh_compare.comparator import run_comparison
-    from dwh_compare.db import connect
-    with (connect(config.source_db, config.statement_timeout_ms) as source,
-          connect(config.target_db, config.statement_timeout_ms) as target):
+    from dwh_compare.db import connect_pair
+    with connect_pair(config) as (source, target):
         return run_comparison(source, target, entries, config, period,
                               on_start=on_start, on_result=on_result, should_stop=stop.is_set)
 

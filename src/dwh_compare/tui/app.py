@@ -174,6 +174,8 @@ class CompareApp(App):
             s, t = self.report.source_snapshot or {}, self.report.target_snapshot or {}
             line = f"OFFLINE • SOURCE {s.get('database', '?')}  →  TARGET {t.get('database', '?')}"
         if self.report is not None:
+            if self.report.shared_snapshot is True:
+                line += "  |  Shared snapshot"
             line += f"  |  Period: {period_label(self.report.period)} ({self.report.period_timezone})"
         elif self.run_active:
             line += f"  |  Running period: {self.resolved_period} ({self.config.period_timezone})"
@@ -199,7 +201,10 @@ class CompareApp(App):
         query = self.query_one("#filter", Input).value.casefold()
         return [name for name in self.names
                 if (query in name.casefold() or
-                    (name in self.entries and query in self.entries[name].full_name.casefold()))
+                    (name in self.entries and any(query in value.casefold() for value in
+                        (self.entries[name].full_name, self.entries[name].target_full_name))) or
+                    (name in self.results and any(query in (value or "").casefold() for value in
+                        (self.results[name].source_object, self.results[name].target_object))))
                 and (not self.problems_only or (name in self.results and
                      (self.results[name].status != "ok" or self.results[name].warnings)))]
 
@@ -252,6 +257,8 @@ class CompareApp(App):
             self.query_one("#sample-note", Static).update(Text("No result yet"))
             return
         headline = Text(r.table + "\n", style="bold")
+        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
+            headline.append(f"SOURCE: {r.source_object}\nTARGET: {r.target_object}\n")
         headline.append_text(_status_text(display_status(r)))
         headline.append(f"  schema={r.schema_status}  data={r.data_status}\n\n")
         for label, val in (("Source", r.source_count), ("Target", r.target_count), ("Matched", r.matched),
@@ -273,7 +280,8 @@ class CompareApp(App):
         schema.update(Text(f"Schema: {r.schema_status}\n\n" + "\n\n".join(
             f"{d.kind}: {d.column or ''}\nSOURCE: {json.dumps(d.source, ensure_ascii=False, default=str)}\n"
             f"TARGET: {json.dumps(d.target, ensure_ascii=False, default=str)}" for d in r.schema_diffs)))
-        scope.update(Text("\n".join([f"Mode: {r.mode or '—'}", f"Date: {r.date_column or '—'}",
+        scope.update(Text("\n".join([f"SOURCE object: {r.source_object or '—'}",
+            f"TARGET object: {r.target_object or '—'}", f"Mode: {r.mode or '—'}", f"Date: {r.date_column or '—'}",
             f"Where: {r.where or '—'}", f"Keys: {', '.join(r.key_columns) or '—'}",
             f"Compared ({len(r.compared_columns)}): {', '.join(r.compared_columns) or '—'}",
             f"Ignored ({len(r.ignored_columns)}): {', '.join(r.ignored_columns) or '—'}",

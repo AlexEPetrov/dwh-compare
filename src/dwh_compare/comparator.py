@@ -23,15 +23,17 @@ logger = logging.getLogger(__name__)
 
 def compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
                   config: AppConfig, period: Period | None) -> TableResult:
-    result = TableResult(table=entry.display_name, status="error", where=entry.where)
+    result = TableResult(table=entry.display_name, status="error", where=entry.where,
+                         source_object=entry.full_name, target_object=entry.target_full_name)
     started = monotonic()
     try:
         with ExitStack() as stack:
             stack.enter_context(table_savepoint(source_conn))
-            stack.enter_context(table_savepoint(target_conn))
+            if target_conn is not source_conn:
+                stack.enter_context(table_savepoint(target_conn))
             _compare_table(source_conn, target_conn, entry, config, period, result)
     except Exception as exc:
-        logger.exception("Failed comparing %s", entry.full_name)
+        logger.exception("Failed comparing %s → %s", entry.full_name, entry.target_full_name)
         result.status = "error"
         result.data_status = "not_checked"
         result.error = str(exc)
@@ -42,12 +44,15 @@ def compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: T
 
 def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
                    config: AppConfig, period: Period | None, result: TableResult) -> None:
+    target_entry = entry.for_target()
     source = list_column_specs(source_conn, entry)
-    target = list_column_specs(target_conn, entry)
-    if not source or not target:
-        raise ValueError(f"Table not found or no columns visible on {'source' if not source else 'target'}: {entry.full_name}")
+    target = list_column_specs(target_conn, target_entry)
+    if not source:
+        raise ValueError(f"Table not found or no columns visible on source: {entry.full_name}")
+    if not target:
+        raise ValueError(f"Table not found or no columns visible on target: {entry.target_full_name}")
     src_pk = list_primary_key(source_conn, entry)
-    tgt_pk = list_primary_key(target_conn, entry)
+    tgt_pk = list_primary_key(target_conn, target_entry)
     ignored = entry.effective_ignore(config.ignore_columns)
     result.ignored_columns = sorted(c for c in source.keys() | target.keys() if c.lower() in ignored)
     raw_keys = [] if entry.mode == "multiset" else (entry.keys if entry.keys is not None else src_pk)
@@ -109,12 +114,12 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
         return
     if date_col and date_col not in skipped and (date_col not in target or source[date_col] != target[date_col]):
         raise ValueError(f"Incompatible date column on source/target: {date_col}")
-    logger.info("Comparing %s mode=%s keys=%s payload=%d date=%s", entry.full_name, result.mode,
-                keys, len(payload), date_col)
-    def args(specs):
-        return (entry, keys, payload, specs, period, date_col, config.period_timezone, config.fetch_size)
-    src = load_index(source_conn, *args(source))
-    tgt = load_index(target_conn, *args(target))
+    logger.info("Comparing %s → %s mode=%s keys=%s payload=%d date=%s",
+                entry.full_name, entry.target_full_name, result.mode, keys, len(payload), date_col)
+    def args(physical_entry, specs):
+        return (physical_entry, keys, payload, specs, period, date_col, config.period_timezone, config.fetch_size)
+    src = load_index(source_conn, *args(entry, source))
+    tgt = load_index(target_conn, *args(target_entry, target))
     plan = compare_indexes(src, tgt, result, config.sample_limit)
     if result.data_status == "invalid_key":
         return
@@ -122,8 +127,8 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: 
     requests = set(plan.samples) | set(plan.changed)
     src_pairs = {r.source_pair for r in requests if r.source_pair is not None}
     tgt_pairs = {r.target_pair for r in requests if r.target_pair is not None}
-    src_rows = fetch_payloads(source_conn, *args(source), src_pairs)
-    tgt_rows = fetch_payloads(target_conn, *args(target), tgt_pairs)
+    src_rows = fetch_payloads(source_conn, *args(entry, source), src_pairs)
+    tgt_rows = fetch_payloads(target_conn, *args(target_entry, target), tgt_pairs)
     if result.mode == "unique_key":
         counts = Counter({c: 0 for c in payload})
         for request in plan.changed:
@@ -138,14 +143,19 @@ def run_comparison(source_conn: PgConnection, target_conn: PgConnection, tables:
                    on_start: Callable[[TableEntry], None] | None = None,
                    on_result: Callable[[TableResult], None] | None = None,
                    should_stop: Callable[[], bool] | None = None) -> RunReport:
-    """One snapshot pair per run; optional observers receive completed results."""
-    report = RunReport(started_at=datetime.now(timezone.utc), period=period,
-                       period_timezone=config.period_timezone,
-                       source_snapshot=snapshot_info(source_conn), target_snapshot=snapshot_info(target_conn))
+    """One shared snapshot or a snapshot pair per run; notify observers of results."""
+    started_at = datetime.now(timezone.utc)
+    shared = source_conn is target_conn
+    source_snapshot = snapshot_info(source_conn)
+    report = RunReport(started_at=started_at, period=period,
+                       period_timezone=config.period_timezone, shared_snapshot=shared,
+                       source_snapshot=source_snapshot,
+                       target_snapshot=source_snapshot if shared else snapshot_info(target_conn))
     for entry in tables:
         if should_stop is not None and should_stop():
             result = TableResult(table=entry.display_name, status="skipped",
-                                 error="Cancelled before table comparison", where=entry.where)
+                                 error="Cancelled before table comparison", where=entry.where,
+                                 source_object=entry.full_name, target_object=entry.target_full_name)
         else:
             if on_start is not None:
                 on_start(entry)

@@ -1,0 +1,658 @@
+diff --git a/docs/comparison.md b/docs/comparison.md
+index d823177..27e4b53 100644
+--- a/docs/comparison.md
++++ b/docs/comparison.md
+@@ -28,7 +28,7 @@ target_count = matched + values_differ + missing_in_source
+ 
+ Окно дат полуоткрыто: от начала первого дня до начала дня после последнего. Для `timestamptz` календарные границы берутся из `period_timezone` (по умолчанию UTC); для `date` и `timestamp` без timezone — календарные даты и локальные значения без конвертации. `date_column` требуется при периоде. Опционально `auto_date_column: true` разрешает выбрать единственного известного кандидата; неоднозначность — ошибка. Без даты таблица имеет статус `skipped`. `-p all` снимает только фильтр периода, но сохраняет `where`.
+ 
+-Каждый endpoint использует отдельный read-only `REPEATABLE READ` snapshot на весь запуск. Savepoint на таблицу изолирует SQL-ошибки, не меняя snapshot других таблиц. Метаданные snapshots включены в отчёт. **Это не общий атомарный снимок двух БД**: необходимо сравнивать одинаковый ETL batch, завершённый бизнес-период или остановить запись на время фиксации снимков. Длительные транзакции удерживают MVCC snapshot. Если соединение потеряно, корректно продолжать в прежнем snapshot невозможно.
++При полностью одинаковых настройках подключения SOURCE и TARGET используют одну read-only транзакцию `REPEATABLE READ` на весь запуск (`shared_snapshot: true`). При разных настройках каждый endpoint использует отдельный snapshot. Savepoint на таблицу изолирует SQL-ошибки, не меняя snapshot других таблиц. Метаданные snapshots включены в отчёт. **Это не общий атомарный снимок двух БД**: необходимо сравнивать одинаковый ETL batch, завершённый бизнес-период или остановить запись на время фиксации снимков. Длительные транзакции удерживают MVCC snapshot. Если соединение потеряно, корректно продолжать в прежнем snapshot невозможно.
+ 
+ ## Итоговые статусы и коды возврата
+ 
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 3adfe1c..a01eb1c 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -76,3 +76,56 @@ tables:
+ | `multiset` | Нет ключа; сравнивается мультимножество всех включённых колонок, включая кратность одинаковых строк |
+ 
+ Ключ никогда не сокращается. Если часть автоматического PK исключена, требуется явное решение: другой полный ключ, `include_columns` или `mode: multiset`. Явный ключ с исключённой колонкой — ошибка. `NULL` в ключе сравнивается как отдельное значение; повтор того же ключа (включая NULL) считается дублем в `unique_key`.
++
++## Разные объекты SOURCE и TARGET (в том числе две VIEW в одной БД)
++
++`schema` и `table` задают объект SOURCE. Необязательные `target_schema` и
++`target_table` независимо переопределяют имена TARGET; отсутствующие поля
++наследуются от SOURCE. Это точные идентификаторы PostgreSQL (не SQL-фрагменты).
++
++```yaml
++# config/registry.yaml
++tables:
++  - schema: mart
++    table: v_orders_old
++    target_schema: mart
++    target_table: v_orders_new
++    keys: [order_nk]
++    date_column: created_at
++    label: Orders regression
++```
++
++Для одной БД укажите одинаковые настройки подключения (в общей конфигурации —
++одинаковые `source_database` и `target_database`). Например:
++
++```yaml
++# config/config.yaml
++server:
++  host: ${DWH_HOST:-localhost}
++  user: ${DWH_USER:-readonly}
++  password: ${DWH_PASSWORD}
++source_database: dwh
++target_database: dwh
++```
++
++```bash
++./dwh-compare.sh tui -p all -t 'Orders regression'
++./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml \
++  -p all -t mart.v_orders_old --json-out report.json --html-out report.html
++```
++
++При полностью одинаковых настройках подключения CLI и TUI используют одну
++read-only транзакцию `REPEATABLE READ` на весь запуск. При разных настройках,
++в том числе при разных ролях в одной БД, snapshots остаются независимыми.
++JSON фиксирует `shared_snapshot`; старый отчёт без этого поля имеет неизвестный
++режим snapshot. Сравниваются результаты VIEW, не их SQL-определения. VIEW должны
++быть детерминированными, с совместимой схемой колонок. Политика сравнения
++(ключи, дата, фильтр, исключения, проверка PK) одинаковая для обеих сторон.
++Для VIEW без PK явно задайте `keys`, если нужен diff по полям.
++
++Один SOURCE можно сравнивать с разными TARGET; дубликаты одной пары и дубликаты
++отчётных имён запрещены. По умолчанию отчётное имя — `source → target` при
++разных именах объектов, иначе прежнее `schema.table`; `label` переопределяет
++его. `-t` выбирает по имени SOURCE или отчётному имени (`label`), `-s` — по
++схеме SOURCE. В JSON, HTML и TUI сохраняются физические имена обеих сторон.
++Материализованные VIEW эта доработка не добавляет.
+diff --git a/src/dwh_compare/cli.py b/src/dwh_compare/cli.py
+index 39d0a48..b981232 100644
+--- a/src/dwh_compare/cli.py
++++ b/src/dwh_compare/cli.py
+@@ -13,7 +13,7 @@ import click
+ from dwh_compare import __version__
+ from dwh_compare.comparator import run_comparison
+ from dwh_compare.config import load_config, load_registry
+-from dwh_compare.db import connect
++from dwh_compare.db import connect_pair
+ from dwh_compare.models import Period
+ from dwh_compare.report import print_report, read_report, write_json, write_json_summary
+ from dwh_compare.html_report import write_html
+@@ -99,10 +99,7 @@ def run_cmd(
+         sys.exit(2)
+ 
+     try:
+-        with (
+-            connect(config.source_db, config.statement_timeout_ms) as source_conn,
+-            connect(config.target_db, config.statement_timeout_ms) as target_conn,
+-        ):
++        with connect_pair(config) as (source_conn, target_conn):
+             report = run_comparison(source_conn, target_conn, selected, config, period_obj)
+     except Exception as exc:
+         logging.getLogger(__name__).exception("Comparison run failed")
+@@ -199,7 +196,8 @@ def list_tables_cmd(registry_path: str, show_all: bool) -> None:
+             continue
+         flag = "on " if t.enabled else "off"
+         date_col = t.date_column or ("(auto)" if t.auto_date_column else "(unset)")
+-        click.echo(f"[{flag}] {t.full_name:40} date={date_col} mode={t.mode}")
++        name = t.full_name if t.full_name == t.target_full_name else f"{t.full_name} → {t.target_full_name}"
++        click.echo(f"[{flag}] {name:40} date={date_col} mode={t.mode}")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/dwh_compare/comparator.py b/src/dwh_compare/comparator.py
+index f62f919..932e222 100644
+--- a/src/dwh_compare/comparator.py
++++ b/src/dwh_compare/comparator.py
+@@ -23,15 +23,17 @@ logger = logging.getLogger(__name__)
+ 
+ def compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
+                   config: AppConfig, period: Period | None) -> TableResult:
+-    result = TableResult(table=entry.display_name, status="error", where=entry.where)
++    result = TableResult(table=entry.display_name, status="error", where=entry.where,
++                         source_object=entry.full_name, target_object=entry.target_full_name)
+     started = monotonic()
+     try:
+         with ExitStack() as stack:
+             stack.enter_context(table_savepoint(source_conn))
+-            stack.enter_context(table_savepoint(target_conn))
++            if target_conn is not source_conn:
++                stack.enter_context(table_savepoint(target_conn))
+             _compare_table(source_conn, target_conn, entry, config, period, result)
+     except Exception as exc:
+-        logger.exception("Failed comparing %s", entry.full_name)
++        logger.exception("Failed comparing %s → %s", entry.full_name, entry.target_full_name)
+         result.status = "error"
+         result.data_status = "not_checked"
+         result.error = str(exc)
+@@ -42,12 +44,15 @@ def compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: T
+ 
+ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry: TableEntry,
+                    config: AppConfig, period: Period | None, result: TableResult) -> None:
++    target_entry = entry.for_target()
+     source = list_column_specs(source_conn, entry)
+-    target = list_column_specs(target_conn, entry)
+-    if not source or not target:
+-        raise ValueError(f"Table not found or no columns visible on {'source' if not source else 'target'}: {entry.full_name}")
++    target = list_column_specs(target_conn, target_entry)
++    if not source:
++        raise ValueError(f"Table not found or no columns visible on source: {entry.full_name}")
++    if not target:
++        raise ValueError(f"Table not found or no columns visible on target: {entry.target_full_name}")
+     src_pk = list_primary_key(source_conn, entry)
+-    tgt_pk = list_primary_key(target_conn, entry)
++    tgt_pk = list_primary_key(target_conn, target_entry)
+     ignored = entry.effective_ignore(config.ignore_columns)
+     result.ignored_columns = sorted(c for c in source.keys() | target.keys() if c.lower() in ignored)
+     raw_keys = [] if entry.mode == "multiset" else (entry.keys if entry.keys is not None else src_pk)
+@@ -109,12 +114,12 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry:
+         return
+     if date_col and date_col not in skipped and (date_col not in target or source[date_col] != target[date_col]):
+         raise ValueError(f"Incompatible date column on source/target: {date_col}")
+-    logger.info("Comparing %s mode=%s keys=%s payload=%d date=%s", entry.full_name, result.mode,
+-                keys, len(payload), date_col)
+-    def args(specs):
+-        return (entry, keys, payload, specs, period, date_col, config.period_timezone, config.fetch_size)
+-    src = load_index(source_conn, *args(source))
+-    tgt = load_index(target_conn, *args(target))
++    logger.info("Comparing %s → %s mode=%s keys=%s payload=%d date=%s",
++                entry.full_name, entry.target_full_name, result.mode, keys, len(payload), date_col)
++    def args(physical_entry, specs):
++        return (physical_entry, keys, payload, specs, period, date_col, config.period_timezone, config.fetch_size)
++    src = load_index(source_conn, *args(entry, source))
++    tgt = load_index(target_conn, *args(target_entry, target))
+     plan = compare_indexes(src, tgt, result, config.sample_limit)
+     if result.data_status == "invalid_key":
+         return
+@@ -122,8 +127,8 @@ def _compare_table(source_conn: PgConnection, target_conn: PgConnection, entry:
+     requests = set(plan.samples) | set(plan.changed)
+     src_pairs = {r.source_pair for r in requests if r.source_pair is not None}
+     tgt_pairs = {r.target_pair for r in requests if r.target_pair is not None}
+-    src_rows = fetch_payloads(source_conn, *args(source), src_pairs)
+-    tgt_rows = fetch_payloads(target_conn, *args(target), tgt_pairs)
++    src_rows = fetch_payloads(source_conn, *args(entry, source), src_pairs)
++    tgt_rows = fetch_payloads(target_conn, *args(target_entry, target), tgt_pairs)
+     if result.mode == "unique_key":
+         counts = Counter({c: 0 for c in payload})
+         for request in plan.changed:
+@@ -138,14 +143,19 @@ def run_comparison(source_conn: PgConnection, target_conn: PgConnection, tables:
+                    on_start: Callable[[TableEntry], None] | None = None,
+                    on_result: Callable[[TableResult], None] | None = None,
+                    should_stop: Callable[[], bool] | None = None) -> RunReport:
+-    """One snapshot pair per run; optional observers receive completed results."""
+-    report = RunReport(started_at=datetime.now(timezone.utc), period=period,
+-                       period_timezone=config.period_timezone,
+-                       source_snapshot=snapshot_info(source_conn), target_snapshot=snapshot_info(target_conn))
++    """One shared snapshot or a snapshot pair per run; notify observers of results."""
++    started_at = datetime.now(timezone.utc)
++    shared = source_conn is target_conn
++    source_snapshot = snapshot_info(source_conn)
++    report = RunReport(started_at=started_at, period=period,
++                       period_timezone=config.period_timezone, shared_snapshot=shared,
++                       source_snapshot=source_snapshot,
++                       target_snapshot=source_snapshot if shared else snapshot_info(target_conn))
+     for entry in tables:
+         if should_stop is not None and should_stop():
+             result = TableResult(table=entry.display_name, status="skipped",
+-                                 error="Cancelled before table comparison", where=entry.where)
++                                 error="Cancelled before table comparison", where=entry.where,
++                                 source_object=entry.full_name, target_object=entry.target_full_name)
+         else:
+             if on_start is not None:
+                 on_start(entry)
+diff --git a/src/dwh_compare/db.py b/src/dwh_compare/db.py
+index 60ce34c..1c3cd22 100644
+--- a/src/dwh_compare/db.py
++++ b/src/dwh_compare/db.py
+@@ -2,7 +2,7 @@
+ from __future__ import annotations
+ 
+ import json
+-from contextlib import contextmanager
++from contextlib import ExitStack, contextmanager
+ from typing import Any, Iterator, Sequence
+ from uuid import uuid4
+ from zoneinfo import ZoneInfo
+@@ -13,7 +13,7 @@ import psycopg2.sql as sql
+ from psycopg2.extensions import connection as PgConnection
+ 
+ from dwh_compare.diff import ColumnSpec, Pair, Index, build_index
+-from dwh_compare.models import DatabaseConfig, Period, TableEntry
++from dwh_compare.models import AppConfig, DatabaseConfig, Period, TableEntry
+ from dwh_compare.type_policy import describe_types, scalar_base
+ 
+ 
+@@ -37,6 +37,19 @@ def connect(cfg: DatabaseConfig, statement_timeout_ms: int = 300_000) -> Iterato
+         conn.close()
+ 
+ 
++@contextmanager
++def connect_pair(config: AppConfig) -> Iterator[tuple[PgConnection, PgConnection]]:
++    """Reuse one read-only transaction only for identical connection settings.
++
++    Different roles or endpoints must not silently share a session.
++    """
++    with ExitStack() as stack:
++        source = stack.enter_context(connect(config.source_db, config.statement_timeout_ms))
++        target = source if config.source_db == config.target_db else stack.enter_context(
++            connect(config.target_db, config.statement_timeout_ms))
++        yield source, target
++
++
+ def snapshot_info(conn: PgConnection) -> dict[str, str]:
+     with conn.cursor() as cur:
+         cur.execute("SELECT pg_catalog.txid_current_snapshot()::text, "
+diff --git a/src/dwh_compare/html_report.py b/src/dwh_compare/html_report.py
+index 79885d4..86c45fd 100644
+--- a/src/dwh_compare/html_report.py
++++ b/src/dwh_compare/html_report.py
+@@ -96,6 +96,7 @@ def _detail(result: TableResult, i: int) -> str:
+     status = _STATUS[result.status]
+     problem = result.status != "ok" or bool(result.warnings)
+     summary = _dl((
++        ("SOURCE object", _metric(result.source_object)), ("TARGET object", _metric(result.target_object)),
+         ("Mode", _metric(result.mode)), ("Schema", _text(result.schema_status)),
+         ("Data", _text(result.data_status)), ("Duration (s)", _metric(result.duration_seconds)),
+         ("SOURCE rows", _metric(result.source_count)), ("TARGET rows", _metric(result.target_count)),
+@@ -203,7 +204,10 @@ def render_html(report: RunReport) -> str:
+     rows = []
+     for i, r in enumerate(report.results, 1):
+         problem = r.status != 'ok' or bool(r.warnings)
+-        cells = (f'<a href="#table-{i}">{_text(r.table)}</a>' + (' <span title="Warnings">!</span>' if r.warnings else ''),
++        object_names = ''
++        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
++            object_names = f'<div class="muted">SOURCE: {_text(r.source_object)}<br>TARGET: {_text(r.target_object)}</div>'
++        cells = (f'<a href="#table-{i}">{_text(r.table)}</a>' + object_names + (' <span title="Warnings">!</span>' if r.warnings else ''),
+                  _badge(_STATUS[r.status]), _text(r.schema_status), _text(r.data_status),
+                  *(_metric(n) for n in (r.source_count, r.target_count, r.matched, r.values_differ, r.missing_in_target, r.missing_in_source)))
+         rows.append(f'<tr data-detail="table-{i}" data-problem="{str(problem).lower()}">' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
+@@ -216,7 +220,9 @@ def render_html(report: RunReport) -> str:
+             '<header><h1>DWH Compare — Comparison Report</h1><p>Overall result: ' + _badge(report.status) + '</p>' + info +
+             '<div class="cards">' + cards + '</div>' + snapshots +
+             '<p class="muted">Exact comparison results. PASS with skipped columns covers only the checked columns. '
+-            'SOURCE and TARGET have separate database snapshots. Logs are not included in the saved report.</p></header>'
++            + ('SOURCE and TARGET share one read-only database snapshot. ' if report.shared_snapshot is True else
++               'SOURCE and TARGET have separate database snapshots. ' if report.shared_snapshot is False else
++               'Snapshot sharing was not recorded. ') + 'Logs are not included in the saved report.</p></header>'
+             '<section class="panel"><h2>Tables</h2><div class="toolbar">'
+             '<label>Find table <input id="search" type="search" placeholder="Schema or table name"></label>'
+             '<label><input type="checkbox" id="problems"> Problems only</label><span id="visible" aria-live="polite"></span>'
+diff --git a/src/dwh_compare/models.py b/src/dwh_compare/models.py
+index 278e679..d88b94a 100644
+--- a/src/dwh_compare/models.py
++++ b/src/dwh_compare/models.py
+@@ -131,6 +131,8 @@ class TableEntry(StrictModel):
+ 
+     schema_name: str = Field(alias="schema")
+     table: str
++    target_schema: str | None = None
++    target_table: str | None = None
+     enabled: bool = True
+     # Optional override; by default PK is taken from Postgres
+     keys: list[str] | None = None
+@@ -148,6 +150,10 @@ class TableEntry(StrictModel):
+     def validate_entry(self) -> TableEntry:
+         if not self.schema_name.strip() or not self.table.strip():
+             raise ValueError("schema and table must not be empty")
++        for name in ("target_schema", "target_table"):
++            value = getattr(self, name)
++            if value is not None and not value.strip():
++                raise ValueError(f"{name} must not be empty")
+         if self.date_column is not None and not self.date_column.strip():
+             raise ValueError("date_column must not be empty")
+         if self.where is not None and not self.where.strip():
+@@ -170,9 +176,30 @@ class TableEntry(StrictModel):
+     def full_name(self) -> str:
+         return f"{self.schema_name}.{self.table}"
+ 
++    @property
++    def target_full_name(self) -> str:
++        return f"{self.target_schema or self.schema_name}.{self.target_table or self.table}"
++
++    def for_target(self) -> TableEntry:
++        """Resolve the physical target; comparison policy stays identical."""
++        return self.model_copy(update={
++            "schema_name": self.target_schema or self.schema_name,
++            "table": self.target_table or self.table,
++            "target_schema": None, "target_table": None,
++        })
++
+     @property
+     def display_name(self) -> str:
+-        return self.label or self.full_name
++        if self.label:
++            return self.label
++        if self.full_name != self.target_full_name:
++            return f"{self.full_name} → {self.target_full_name}"
++        return self.full_name
++
++    @property
++    def selection_names(self) -> set[str]:
++        # Preserve source-name selection; allow exact pair label for multiple targets.
++        return {name.lower() for name in (self.full_name, self.table, self.display_name)}
+ 
+     def effective_ignore(self, global_ignore: list[str]) -> set[str]:
+         return (
+@@ -185,7 +212,8 @@ class Registry(StrictModel):
+ 
+     @model_validator(mode="after")
+     def unique_tables(self) -> Registry:
+-        names = [t.full_name for t in self.tables]
++        names = [(t.schema_name, t.table, t.target_schema or t.schema_name,
++                  t.target_table or t.table) for t in self.tables]
+         labels = [t.display_name for t in self.tables]
+         if len(names) != len(set(names)) or len(labels) != len(set(labels)):
+             raise ValueError("Duplicate table or report label in registry")
+@@ -205,13 +233,13 @@ class Registry(StrictModel):
+             result = [t for t in result if t.schema_name.lower() in schema_set]
+         if only:
+             names = {n.lower() for n in only}
+-            unknown = names - {name.lower() for t in result for name in (t.full_name, t.table)}
++            unknown = names - {name for t in result for name in t.selection_names}
+             if unknown:
+                 raise ValueError(f"Unknown or disabled selected tables: {', '.join(sorted(unknown))}")
+             result = [
+                 t
+                 for t in result
+-                if t.full_name.lower() in names or t.table.lower() in names
++                if t.selection_names & names
+             ]
+         return result
+ 
+@@ -286,6 +314,9 @@ class DuplicateKey(BaseModel):
+ 
+ class TableResult(BaseModel):
+     table: str
++    # Optional for reports saved before target overrides were introduced.
++    source_object: str | None = None
++    target_object: str | None = None
+     status: Literal["ok", "differ", "error", "skipped"]
+     mode: str | None = None
+     schema_status: Literal["pass", "fail", "not_checked"] = "not_checked"
+@@ -326,6 +357,7 @@ class RunReport(BaseModel):
+     period_timezone: str = "UTC"
+     source_snapshot: dict[str, str] | None = None
+     target_snapshot: dict[str, str] | None = None
++    shared_snapshot: bool | None = None
+     results: list[TableResult] = Field(default_factory=list)
+ 
+     @computed_field
+diff --git a/src/dwh_compare/report.py b/src/dwh_compare/report.py
+index da5e7b9..cf5a74d 100644
+--- a/src/dwh_compare/report.py
++++ b/src/dwh_compare/report.py
+@@ -29,6 +29,8 @@ def print_report(report: RunReport) -> None:
+         if snap:
+             console.print(f"{label}: {snap['database']} snapshot={snap['snapshot']} "
+                           f"at {snap['transaction_time']}", markup=False)
++    if report.shared_snapshot is True:
++        console.print("SOURCE and TARGET share one read-only snapshot.", markup=False)
+     overview = Table(show_header=True, header_style="bold")
+     for name in ("Table", "Status", "Mode", "Schema", "Data"):
+         overview.add_column(name)
+@@ -41,6 +43,8 @@ def print_report(report: RunReport) -> None:
+                                                 r.missing_in_target, r.missing_in_source, r.values_differ)))
+     console.print(overview)
+     for r in report.results:
++        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
++            console.print(f"{r.table}: SOURCE {r.source_object} → TARGET {r.target_object}", markup=False)
+         for warning in r.warnings:
+             console.print(f"WARNING {r.table}: {warning}", markup=False, style="yellow")
+         if r.error:
+diff --git a/src/dwh_compare/tui/app.py b/src/dwh_compare/tui/app.py
+index 8070ecd..94fd298 100644
+--- a/src/dwh_compare/tui/app.py
++++ b/src/dwh_compare/tui/app.py
+@@ -174,6 +174,8 @@ class CompareApp(App):
+             s, t = self.report.source_snapshot or {}, self.report.target_snapshot or {}
+             line = f"OFFLINE • SOURCE {s.get('database', '?')}  →  TARGET {t.get('database', '?')}"
+         if self.report is not None:
++            if self.report.shared_snapshot is True:
++                line += "  |  Shared snapshot"
+             line += f"  |  Period: {period_label(self.report.period)} ({self.report.period_timezone})"
+         elif self.run_active:
+             line += f"  |  Running period: {self.resolved_period} ({self.config.period_timezone})"
+@@ -199,7 +201,10 @@ class CompareApp(App):
+         query = self.query_one("#filter", Input).value.casefold()
+         return [name for name in self.names
+                 if (query in name.casefold() or
+-                    (name in self.entries and query in self.entries[name].full_name.casefold()))
++                    (name in self.entries and any(query in value.casefold() for value in
++                        (self.entries[name].full_name, self.entries[name].target_full_name))) or
++                    (name in self.results and any(query in (value or "").casefold() for value in
++                        (self.results[name].source_object, self.results[name].target_object))))
+                 and (not self.problems_only or (name in self.results and
+                      (self.results[name].status != "ok" or self.results[name].warnings)))]
+ 
+@@ -252,6 +257,8 @@ class CompareApp(App):
+             self.query_one("#sample-note", Static).update(Text("No result yet"))
+             return
+         headline = Text(r.table + "\n", style="bold")
++        if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
++            headline.append(f"SOURCE: {r.source_object}\nTARGET: {r.target_object}\n")
+         headline.append_text(_status_text(display_status(r)))
+         headline.append(f"  schema={r.schema_status}  data={r.data_status}\n\n")
+         for label, val in (("Source", r.source_count), ("Target", r.target_count), ("Matched", r.matched),
+@@ -273,7 +280,8 @@ class CompareApp(App):
+         schema.update(Text(f"Schema: {r.schema_status}\n\n" + "\n\n".join(
+             f"{d.kind}: {d.column or ''}\nSOURCE: {json.dumps(d.source, ensure_ascii=False, default=str)}\n"
+             f"TARGET: {json.dumps(d.target, ensure_ascii=False, default=str)}" for d in r.schema_diffs)))
+-        scope.update(Text("\n".join([f"Mode: {r.mode or '—'}", f"Date: {r.date_column or '—'}",
++        scope.update(Text("\n".join([f"SOURCE object: {r.source_object or '—'}",
++            f"TARGET object: {r.target_object or '—'}", f"Mode: {r.mode or '—'}", f"Date: {r.date_column or '—'}",
+             f"Where: {r.where or '—'}", f"Keys: {', '.join(r.key_columns) or '—'}",
+             f"Compared ({len(r.compared_columns)}): {', '.join(r.compared_columns) or '—'}",
+             f"Ignored ({len(r.ignored_columns)}): {', '.join(r.ignored_columns) or '—'}",
+diff --git a/src/dwh_compare/tui/session.py b/src/dwh_compare/tui/session.py
+index 6a4d7e2..6f985f3 100644
+--- a/src/dwh_compare/tui/session.py
++++ b/src/dwh_compare/tui/session.py
+@@ -26,9 +26,8 @@ def execute_comparison(config: AppConfig, entries: Sequence[TableEntry], period:
+                        on_result: Callable[[TableResult], None]) -> RunReport:
+     # Import lazily so the saved report viewer never opens connections.
+     from dwh_compare.comparator import run_comparison
+-    from dwh_compare.db import connect
+-    with (connect(config.source_db, config.statement_timeout_ms) as source,
+-          connect(config.target_db, config.statement_timeout_ms) as target):
++    from dwh_compare.db import connect_pair
++    with connect_pair(config) as (source, target):
+         return run_comparison(source, target, entries, config, period,
+                               on_start=on_start, on_result=on_result, should_stop=stop.is_set)
+ 
+diff --git a/tests/test_html_report.py b/tests/test_html_report.py
+index 435bf6a..c4190fd 100644
+--- a/tests/test_html_report.py
++++ b/tests/test_html_report.py
+@@ -151,7 +151,7 @@ def test_cli_offline_export_and_run(tmp_path, monkeypatch):
+     write_json_summary(report, summary)
+     def forbidden(*args, **kwargs):
+         pytest.fail("Offline report must not connect to a database")
+-    monkeypatch.setattr(cli, "connect", forbidden)
++    monkeypatch.setattr(cli, "connect_pair", forbidden)
+     runner = CliRunner()
+     result = runner.invoke(cli.main, ["report", str(full), "--html-out", str(html)])
+     assert result.exit_code == 0, result.output
+@@ -163,7 +163,7 @@ def test_cli_offline_export_and_run(tmp_path, monkeypatch):
+     config, registry = tmp_path / "config.yaml", tmp_path / "registry.yaml"
+     config.write_text("server: {user: readonly}\nsource_database: prod\ntarget_database: test\n")
+     registry.write_text("tables: [{schema: mart, table: orders}]\n")
+-    monkeypatch.setattr(cli, "connect", lambda *_: nullcontext(object()))
++    monkeypatch.setattr(cli, "connect_pair", lambda *_: nullcontext((object(), object())))
+     monkeypatch.setattr(cli, "run_comparison", lambda *_: report)
+     result = runner.invoke(cli.main, ["run", "-c", str(config), "-r", str(registry), "-p", "all",
+                                      "--json-out", str(full), "--html-out", str(html)])
+diff --git a/tests/test_postgres_integration.py b/tests/test_postgres_integration.py
+index 26fd8e9..4fca156 100644
+--- a/tests/test_postgres_integration.py
++++ b/tests/test_postgres_integration.py
+@@ -196,3 +196,88 @@ def test_timestamptz_period_uses_configured_calendar(pair):
+     r = pair.run(pair.entry(date_column="d"), period=Period(start=date(2026,10,25),end=date(2026,10,25)),
+                  period_timezone="Europe/Moscow").results[0]
+     assert r.status == "ok" and r.matched == 1
++
++
++def test_named_target_view_same_database_and_shared_snapshot(pair):
++    from dwh_compare.db import connect_pair
++    from dwh_compare.comparator import run_comparison
++    from dwh_compare.tui.session import execute_comparison
++    from threading import Event
++
++    pair.execute(0, "CREATE TABLE {schema}.base (nk text, d date, active boolean, v integer)")
++    pair.execute(0, "INSERT INTO {schema}.base VALUES ('changed','2026-10-25',true,10), "
++                 "('same','2026-10-25',true,20), ('outside','2026-10-24',true,30), "
++                 "('inactive','2026-10-25',false,40)")
++    pair.execute(0, "CREATE VIEW {schema}.old_view AS SELECT nk,d,active,v FROM {schema}.base")
++    pair.execute(0, 'CREATE VIEW {schema}."New View" AS SELECT nk,d,active, '
++                 "CASE WHEN nk <> 'same' THEN v+1 ELSE v END AS v FROM {schema}.base")
++    source = pair.config().source_db
++    cfg = AppConfig(source=source, target=source, sample_limit=10)
++    entry = pair.entry('old_view', target_table='New View', keys=['nk'], date_column='d',
++                       where='active', label='View regression')
++    period = Period.parse('2026-10-25')
++    bad = pair.entry('old_view', target_table='missing_view', keys=['nk'])
++    broken = pair.entry('old_view', target_table='New View', keys=['nk'], date_column='d',
++                        where='bad_column > 0', label='Invalid filter')
++
++    with connect_pair(cfg) as (src, tgt):
++        assert src is tgt
++        # A concurrent commit after the snapshot is established must not affect either scan.
++        with src.cursor() as cur:
++            cur.execute('SELECT txid_current_snapshot()')
++        pair.execute(0, "UPDATE {schema}.base SET v=100 WHERE nk='changed'")
++        report = run_comparison(src, tgt, [bad, broken, entry], cfg, period)
++    assert report.shared_snapshot is True
++    assert report.source_snapshot == report.target_snapshot
++    assert [r.status for r in report.results] == ['error', 'error', 'differ']
++    assert 'missing_view' in report.results[0].error and 'target' in report.results[0].error
++    r = report.results[-1]
++    assert r.table == 'View regression'
++    assert r.source_object == entry.full_name and r.target_object == entry.target_full_name
++    assert (r.source_count, r.target_count, r.matched, r.values_differ) == (2, 2, 1, 1)
++    assert (r.missing_in_source, r.missing_in_target) == (0, 0)
++    assert r.column_diff_counts['v'] == 1
++    assert r.samples[0].key == {'nk': 'changed'}
++    assert [(c.column, c.source, c.target) for c in r.samples[0].columns] == [('v', '10', '11')]
++    # TUI uses the same connection policy; a new run sees the new values.
++    fresh = execute_comparison(cfg, [entry], period, Event(), lambda _: None, lambda _: None)
++    assert fresh.shared_snapshot is True
++    assert [(c.source, c.target) for c in fresh.results[0].samples[0].columns] == [('100', '101')]
++
++
++def test_target_schema_and_table_in_different_databases(pair):
++    from dwh_compare.db import connect_pair
++    from dwh_compare.comparator import run_comparison
++    from click.testing import CliRunner
++    from dwh_compare.cli import main
++    import json
++
++    pair.execute(0, "CREATE VIEW {schema}.old_view AS SELECT 'a'::text AS nk, 10 AS v")
++    pair.execute(1, "CREATE SCHEMA {schema}_target")
++    try:
++        pair.execute(1, "CREATE VIEW {schema}_target.new_view AS SELECT 'a'::text AS nk, 11 AS v")
++        entry = pair.entry('old_view', target_schema=pair.entry().schema_name + '_target',
++                           target_table='new_view', keys=['nk'])
++        cfg = pair.config()
++        with connect_pair(cfg) as (src, tgt):
++            assert src is not tgt
++            report = run_comparison(src, tgt, [entry], cfg, None)
++        assert report.shared_snapshot is False
++        r = report.results[0]
++        assert (r.values_differ, r.missing_in_source, r.missing_in_target) == (1, 0, 0)
++        assert [(c.column, c.source, c.target) for c in r.samples[0].columns] == [('v', '10', '11')]
++        # Exercise the public CLI, JSON and HTML using the real views.
++        runner = CliRunner()
++        with runner.isolated_filesystem():
++            from pathlib import Path
++            Path('config.yaml').write_text(cfg.model_dump_json(exclude_none=True), encoding='utf-8')
++            Path('registry.yaml').write_text(json.dumps({'tables': [entry.model_dump(by_alias=True)]}), encoding='utf-8')
++            invocation = runner.invoke(main, ['run', '-c', 'config.yaml', '-r', 'registry.yaml', '-p', 'all',
++                '--json-out', 'result.json', '--html-out', 'result.html'])
++            assert invocation.exit_code == 1, invocation.output
++            output = json.loads(Path('result.json').read_text())
++            assert output['results'][0]['target_object'] == entry.target_full_name
++            assert output['results'][0]['values_differ'] == 1
++            assert entry.target_full_name in Path('result.html').read_text()
++    finally:
++        pair.execute(1, 'DROP SCHEMA {schema}_target CASCADE')
+diff --git a/tests/test_target_objects.py b/tests/test_target_objects.py
+new file mode 100644
+index 0000000..5f61e6f
+--- /dev/null
++++ b/tests/test_target_objects.py
+@@ -0,0 +1,69 @@
++"""Registry mappings and report compatibility without a database."""
++from datetime import datetime, timezone
++
++import pytest
++
++from dwh_compare.html_report import render_html
++from dwh_compare.models import Registry, RunReport, TableEntry, TableResult
++
++
++@pytest.mark.parametrize(('overrides', 'expected'), [
++    ({}, ('mart', 'orders')),
++    ({'target_schema': 'test'}, ('test', 'orders')),
++    ({'target_table': 'orders_new'}, ('mart', 'orders_new')),
++    ({'target_schema': 'New Schema', 'target_table': 'Order View'}, ('New Schema', 'Order View')),
++])
++def test_target_inheritance_and_policy(overrides, expected):
++    entry = TableEntry(schema='mart', table='orders', keys=['nk'], date_column='d',
++                       where='active', ignore_columns=['id'], mode='unique_key', **overrides)
++    target = entry.for_target()
++    assert (target.schema_name, target.table) == expected
++    assert entry.full_name == 'mart.orders'
++    assert entry.target_full_name == '.'.join(expected)
++    assert target.target_schema is target.target_table is None
++    for name in ('keys', 'date_column', 'where', 'ignore_columns', 'mode'):
++        assert getattr(target, name) == getattr(entry, name)
++    if not overrides:
++        assert entry.display_name == entry.full_name
++    else:
++        assert entry.display_name == f'{entry.full_name} → {entry.target_full_name}'
++
++
++@pytest.mark.parametrize('field', ['target_schema', 'target_table'])
++@pytest.mark.parametrize('value', ['', '   '])
++def test_blank_override_is_not_inheritance(field, value):
++    with pytest.raises(ValueError, match=field):
++        TableEntry(schema='mart', table='orders', **{field: value})
++
++
++def test_registry_pairs_and_selection():
++    a = TableEntry(schema='mart', table='orders', target_table='old')
++    b = TableEntry(schema='mart', table='orders', target_table='new', label='regression')
++    registry = Registry(tables=[a, b])
++    assert registry.enabled_tables(only=['mart.orders']) == [a, b]
++    assert registry.enabled_tables(only=['regression']) == [b]
++    assert registry.enabled_tables(only=[a.display_name]) == [a]
++    assert registry.enabled_tables(schemas=['mart']) == [a, b]
++    with pytest.raises(ValueError, match='Duplicate'):
++        Registry(tables=[a, a.model_copy(update={'label': 'duplicate'})])
++    with pytest.raises(ValueError, match='Duplicate'):
++        Registry(tables=[TableEntry(schema='mart', table='orders'),
++                         TableEntry(schema='mart', table='orders', target_schema='mart', target_table='orders')])
++
++
++def test_report_names_escaped_and_old_report_accepted():
++    old = RunReport(started_at=datetime.now(timezone.utc), results=[TableResult(table='legacy', status='ok')])
++    old_json = old.model_dump(mode='json')
++    old_json.pop('shared_snapshot')
++    old_json['results'][0].pop('source_object')
++    old_json['results'][0].pop('target_object')
++    assert RunReport.model_validate(old_json).shared_snapshot is None
++    old.shared_snapshot = True
++    old.results[0].source_object = 'mart.v_old'
++    old.results[0].target_object = 'mart.<img src=x>'
++    html = render_html(old)
++    assert 'SOURCE: mart.v_old' in html
++    assert 'TARGET: mart.&lt;img src=x&gt;' in html
++    assert '<img src=x>' not in html
++    assert 'share one read-only database snapshot' in html
++    assert RunReport.model_validate_json(old.model_dump_json()).results[0].target_object == 'mart.<img src=x>'

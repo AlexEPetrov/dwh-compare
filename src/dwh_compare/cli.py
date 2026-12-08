@@ -13,7 +13,7 @@ import click
 from dwh_compare import __version__
 from dwh_compare.comparator import run_comparison
 from dwh_compare.config import load_config, load_registry
-from dwh_compare.db import connect
+from dwh_compare.db import connect_pair
 from dwh_compare.models import Period
 from dwh_compare.report import print_report, read_report, write_json, write_json_summary
 from dwh_compare.html_report import write_html
@@ -99,10 +99,7 @@ def run_cmd(
         sys.exit(2)
 
     try:
-        with (
-            connect(config.source_db, config.statement_timeout_ms) as source_conn,
-            connect(config.target_db, config.statement_timeout_ms) as target_conn,
-        ):
+        with connect_pair(config) as (source_conn, target_conn):
             report = run_comparison(source_conn, target_conn, selected, config, period_obj)
     except Exception as exc:
         logging.getLogger(__name__).exception("Comparison run failed")
@@ -199,7 +196,8 @@ def list_tables_cmd(registry_path: str, show_all: bool) -> None:
             continue
         flag = "on " if t.enabled else "off"
         date_col = t.date_column or ("(auto)" if t.auto_date_column else "(unset)")
-        click.echo(f"[{flag}] {t.full_name:40} date={date_col} mode={t.mode}")
+        name = t.full_name if t.full_name == t.target_full_name else f"{t.full_name} → {t.target_full_name}"
+        click.echo(f"[{flag}] {name:40} date={date_col} mode={t.mode}")
 
 
 if __name__ == "__main__":
