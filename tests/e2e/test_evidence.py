@@ -103,3 +103,53 @@ def test_validation_and_sample_count_expectations():
     rows = evidence.expectation_rows({'sample_counts': {'values_differ': 1}},
                                     {'results': [{'samples': [{'status': 'values_differ'}, {'status': 'missing_in_source'}]}]}, {}, '', '')
     assert rows[0][-1] == 'MISMATCH'
+
+
+@pytest.mark.parametrize('html_secret', ['safe report', 'test-secret-123', 'a&amp;b-secret'])
+def test_named_view_and_html_evidence(tmp_path, html_secret):
+    folder = tmp_path / 'cases' / 'named-view'
+    html = tmp_path / 'report.html'
+    env = {'E2E_SOURCE_PASSWORD': 'test-secret-123', 'E2E_TARGET_PASSWORD': 'a&b-secret',
+           'E2E_TARGET_SCHEMA': 'demo_target'}
+    source = {'exists': True, 'kind': 'VIEW', 'columns': [{'name': 'v', 'type': 'integer',
+              'not_null': False, 'default': None}], 'constraints': [],
+              'ddl': 'CREATE VIEW demo.old_view AS SELECT 1 AS v;', 'row_count': 1,
+              'rows': [['1']], 'truncated': False}
+    target = {**source, 'ddl': 'CREATE VIEW demo_target.new_view AS SELECT 2 AS v;', 'rows': [['2']]}
+    fixture = {'scope': 'synthetic', 'row_limit': 200, 'tables': [{'schema': 'demo', 'table': 'old_view',
+               'target_schema': 'demo_target', 'target_table': 'new_view', 'enabled': True,
+               'source': source, 'target': target}]}
+    content = '<!doctype html><p>' + html_secret + '</p>'
+
+    def invoke():
+        html.write_text(content, encoding='utf-8')
+        return subprocess.CompletedProcess([], 1, 'RESULT: FAIL', '')
+
+    token = evidence.CURRENT_CASE.set(folder)
+    try:
+        evidence.capture_cli(env, ['run', '--html-out', html], invoke, fixture=lambda: fixture)
+    finally:
+        evidence.CURRENT_CASE.reset(token)
+    evidence.render(tmp_path)
+    inv = folder / 'invocation-01'
+    page = (folder / 'index.html').read_text()
+    assert 'demo.old_view → demo_target.new_view' in page
+    assert 'CREATE VIEW demo_target.new_view AS SELECT 2 AS v;' in page
+    assert (tmp_path / 'fixtures/same_database.sql').is_file()
+    if html_secret != 'safe report':
+        assert not (inv / 'comparison-report.html').exists()
+        assert 'HTML withheld' in page
+        assert 'test-secret-123' not in page
+    else:
+        assert (inv / 'comparison-report.html').read_text() == content
+        assert 'invocation-01/comparison-report.html' in page
+
+
+def test_shared_snapshot_and_multiple_results_expectations():
+    expected = {'shared_snapshot': True, 'results': [{'matched': 4}, {'values_differ': 1}]}
+    actual = {'shared_snapshot': True, 'results': [{'matched': 4, 'extra': 1}, {'values_differ': 1}]}
+    rows = evidence.expectation_rows(expected, actual, {}, '', '')
+    assert len(rows) == 3 and all(r[-1] == 'MATCH' for r in rows)
+    actual['shared_snapshot'] = False
+    assert any(r[0] == 'shared_snapshot' and r[-1] == 'MISMATCH'
+               for r in evidence.expectation_rows(expected, actual, {}, '', ''))

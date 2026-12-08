@@ -32,3 +32,15 @@ DWH_COMPARE_REQUIRE_E2E=1 .venv/bin/python -m pytest -v -m e2e
 ```
 
 См. [снимок интерфейса](tui.md#скриншот).
+
+## E2E в одной БД
+
+Матрица [`same_database_cases.yaml`](../tests/e2e/same_database_cases.yaml) проверяет
+разные VIEW/таблицы и схемы, `target_*`, выбор по label, общий snapshot, JSON/HTML и
+изоляцию SQL-ошибок. Нужен только `DWH_COMPARE_TEST_SOURCE_DSN` выделенной тестовой БД.
+
+```bash
+DWH_COMPARE_REQUIRE_E2E=1 .venv/bin/python -m pytest -v tests/e2e/test_same_database.py
+```
+
+Эти сценарии автоматически включены в общий запуск E2E и публикацию GitHub Pages.

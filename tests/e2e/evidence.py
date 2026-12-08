@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from contextvars import ContextVar
 from hashlib import sha256
-from html import escape
+from html import escape, unescape
 import json
 import os
 from pathlib import Path
@@ -67,7 +67,8 @@ def safe_data(value, env):
     return redact(value, env) if isinstance(value, str) else value
 
 
-def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int = 200) -> dict:
+def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int = 200,
+                     *, target_schema: str | None = None) -> dict:
     """Read only the schema created by the E2E fixture, before invoking the CLI.
 
     No arbitrary registry SQL is executed. Full fixture rows (before filters) are
@@ -79,19 +80,31 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
         raise ValueError("Refusing to capture data outside an owned E2E schema")
     if len(connections) != 2 or limit < 1:
         raise ValueError("Expected two fixture connections and positive row limit")
+    if target_schema is not None and target_schema != schema + "_target":
+        raise ValueError("Refusing to capture an unowned target schema")
+    schema_names = {schema: schema, "${E2E_SCHEMA}": schema}
+    if target_schema is not None:
+        schema_names.update({target_schema: target_schema, "${E2E_TARGET_SCHEMA}": target_schema})
     tables = []
     for entry in entries:
         if entry.get("schema") not in (schema, "${E2E_SCHEMA}"):
             raise ValueError("Refusing to capture a registry entry outside the fixture schema")
         table = entry["table"]
-        item = {"schema": schema, "table": table, "enabled": entry.get("enabled", True)}
+        target_schema_ref = entry.get("target_schema") or entry["schema"]
+        if target_schema_ref not in schema_names:
+            raise ValueError("Refusing to capture a target outside the owned E2E schemas")
+        target_name = entry.get("target_table") or table
+        item = {"schema": schema, "table": table, "target_schema": schema_names[target_schema_ref],
+                "target_table": target_name, "enabled": entry.get("enabled", True)}
         for side, conn in zip(("source", "target"), connections, strict=True):
+            side_schema, side_table = ((schema, table) if side == "source" else
+                                       (item["target_schema"], target_name))
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT c.oid FROM pg_catalog.pg_class c
+                    SELECT c.oid, c.relkind FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
-                """, (schema, table))
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v')
+                """, (side_schema, side_table))
                 relation = cur.fetchone()
                 if relation is None:
                     item[side] = {"exists": False}
@@ -111,7 +124,7 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
                     FROM pg_catalog.pg_constraint WHERE conrelid = %s ORDER BY conname
                 """, (relation[0],))
                 constraints = [{"name": name, "definition": definition} for name, definition in cur.fetchall()]
-                ident = sql.Identifier(schema, table)
+                ident = sql.Identifier(side_schema, side_table)
                 cur.execute(sql.SQL("SELECT count(*) FROM {}").format(ident))
                 count = cur.fetchone()[0]
                 expressions = sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c["name"])) for c in columns)
@@ -126,10 +139,14 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
                                (" NOT NULL" if c["not_null"] else "") for c in columns]
                 definitions.extend("CONSTRAINT " + quoted(c["name"]) + " " + c["definition"] for c in constraints)
                 ddl = "CREATE TABLE " + ident.as_string(conn) + " (\n    " + ",\n    ".join(definitions) + "\n);"
-                item[side] = {"exists": True, "columns": columns, "constraints": constraints, "ddl": ddl,
+                kind = "VIEW" if relation[1] == "v" else "TABLE"
+                if kind == "VIEW":
+                    cur.execute("SELECT pg_catalog.pg_get_viewdef(%s::oid, true)", (relation[0],))
+                    ddl = "CREATE VIEW " + ident.as_string(conn) + " AS\n" + cur.fetchone()[0].rstrip(";\n") + ";"
+                item[side] = {"exists": True, "kind": kind, "columns": columns, "constraints": constraints, "ddl": ddl,
                               "row_count": count, "rows": rows, "truncated": count > len(rows)}
         tables.append(item)
-    return {"scope": "Full synthetic fixture tables before CLI period/WHERE filters; registry selection is not applied.",
+    return {"scope": "Full synthetic fixture objects before CLI period/WHERE filters; registry selection is not applied.",
             "row_limit": limit, "tables": tables}
 
 
@@ -146,6 +163,7 @@ def capture_cli(env: dict[str, str], args, invoke, *, fixture=None, expected=Non
         "registry.yaml": _arg_path(args, "-r", "--registry"),
         "report.json": _arg_path(args, "--json-out"),
         "summary.json": _arg_path(args, "--json-summary"),
+        "comparison-report.html": _arg_path(args, "--html-out"),
     }
     # Files are the actual materialized inputs, including deliberately malformed YAML.
     def copy(name):
@@ -159,7 +177,7 @@ def capture_cli(env: dict[str, str], args, invoke, *, fixture=None, expected=Non
     (folder / "command.txt").write_text(redact(shlex.join(["python", "-m", "dwh_compare", *safe_args]), env) + "\n", encoding="utf-8")
     # Only show variables required to interpret the YAML; never dump the process environment.
     variables = {k: ("<redacted>" if k.endswith("_PASSWORD") else redact(v, env))
-                 for k, v in sorted(env.items()) if k == "E2E_SCHEMA" or re.fullmatch(
+                 for k, v in sorted(env.items()) if k in {"E2E_SCHEMA", "E2E_TARGET_SCHEMA"} or re.fullmatch(
                      r"E2E_(SOURCE|TARGET)_(HOST|PORT|DATABASE|USER|PASSWORD|SSLMODE)", k)}
     write_json(folder / "environment.json", variables)
     if expected is not None:
@@ -186,6 +204,16 @@ def capture_cli(env: dict[str, str], args, invoke, *, fixture=None, expected=Non
     finally:
         for name in ("report.json", "summary.json"):
             copy(name)
+        html = paths["comparison-report.html"]
+        if html is not None and html.is_file():
+            content = html.read_text(encoding="utf-8")
+            # Do not rewrite executable HTML: that could invalidate the CSP hashes.
+            # Publish the exact CLI artifact only when it contains no redaction matches.
+            decoded = unescape(content)
+            if content == redact(content, env) and decoded == redact(decoded, env):
+                (folder / "comparison-report.html").write_text(content, encoding="utf-8")
+            else:
+                meta["html_omitted"] = "HTML withheld because it requires credential redaction."
         report = paths["report.json"]
         if report is not None and report.is_file():
             try:
@@ -227,20 +255,24 @@ def fixture_panel(inv):
              f"<a href='{quote(inv.name)}/fixture-data.json'>Raw fixture data and schema (JSON)</a>"]
     for table in data["tables"]:
         title = f"{table['schema']}.{table['table']}"
-        parts.append(f"<h4>{escape(title)}{' (disabled)' if not table['enabled'] else ''}</h4>")
+        target_title = f"{table.get('target_schema', table['schema'])}.{table.get('target_table', table['table'])}"
+        pair_title = title if title == target_title else f"{title} → {target_title}"
+        parts.append(f"<h4>{escape(pair_title)}{' (disabled)' if not table['enabled'] else ''}</h4>")
         for side in ("source", "target"):
             info = table[side]
-            parts.append(f"<h4>{side.upper()}</h4>")
+            object_title = title if side == "source" else target_title
+            parts.append(f"<h4>{side.upper()} · {escape(object_title)}</h4>")
             if not info["exists"]:
                 parts.append("<p>Table does not exist on this side.</p>")
                 continue
             shown = len(info["rows"])
             parts.append(f"<p>{shown} of {info['row_count']} rows shown{' · truncated' if info['truncated'] else ''}</p>")
             parts.append(html_table([c["name"] for c in info["columns"]], info["rows"]))
-            parts.append("<details><summary>Table structure (DDL and catalog metadata)</summary>")
+            parts.append("<details><summary>Object structure (DDL and catalog metadata)</summary>")
             if info.get("ddl"):
-                parts.append("<p>CREATE TABLE skeleton from live catalogs; excludes indexes and storage settings.</p>"
-                             f"<pre>{escape(info['ddl'])}</pre>")
+                description = ("VIEW definition from live catalogs." if info.get("kind") == "VIEW" else
+                               "CREATE TABLE skeleton from live catalogs; excludes indexes and storage settings.")
+                parts.append(f"<p>{description}</p><pre>{escape(info['ddl'])}</pre>")
             parts.append(html_table(["Column", "PostgreSQL type", "NOT NULL", "Default"],
                          [[c["name"], c["type"], c["not_null"], c["default"]] for c in info["columns"]]))
             if info["constraints"]:
@@ -278,6 +310,10 @@ def expectation_rows(expected, actual, meta, stdout, stderr):
     first = results[0] if results else {}
     if "result" in expected:
         compare("results[0]", expected["result"], first)
+    if "results" in expected:
+        compare("results", expected["results"], actual.get("results", MISSING))
+    if "shared_snapshot" in expected:
+        compare("shared_snapshot", expected["shared_snapshot"], actual.get("shared_snapshot", MISSING))
     for field, key in (("tables", "table"), ("table_statuses", "status")):
         if field in expected:
             compare(field, expected[field], [r.get(key) for r in results] if "results" in actual else MISSING)
@@ -360,7 +396,7 @@ def render(base: Path) -> None:
     # Publish only checked-in synthetic SQL, not arbitrary files from a database or environment.
     fixture_dir = base / "fixtures"
     fixture_dir.mkdir(exist_ok=True)
-    names = ("common.sql", "source.sql", "target.sql")
+    names = ("common.sql", "source.sql", "target.sql", "same_database.sql")
     for name in names:
         path = Path(__file__).resolve().parent / name
         if path.is_file():
@@ -400,6 +436,10 @@ def render(base: Path) -> None:
                 parts.append(file_panel(inv / name, opened=name in {"config.yaml", "registry.yaml"}))
             parts.append(fixture_panel(inv))
             parts.append(expectations_panel(inv, meta))
+            if (inv / "comparison-report.html").is_file():
+                parts.append(f"<p><a href='{quote(inv.name)}/comparison-report.html'>Open actual comparison HTML report</a></p>")
+            if meta.get("html_omitted"):
+                parts.append(f"<p>{escape(meta['html_omitted'])}</p>")
             for name in ("stdout.txt", "stderr.txt", "report.json", "summary.json"):
                 parts.append(file_panel(inv / name, opened=name == "stdout.txt"))
             if not (inv / "report.json").exists():
