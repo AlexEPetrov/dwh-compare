@@ -19,3 +19,6 @@ INSERT INTO __SCHEMA__.custom_types VALUES
  ('a','sum',100.00,'sum','{sum,NULL,"NULL"}','{10.00,20}'),
  ('b','sum',10.00,'avg','{sum,avg}','{10,20}'),
  ('c',NULL,NULL,NULL,NULL,NULL);
+
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_clean AS SELECT * FROM __SCHEMA__.clean;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_custom_types AS SELECT * FROM __SCHEMA__.custom_types;

@@ -20,3 +20,31 @@ CREATE VIEW __TARGET_SCHEMA__.new_view AS SELECT nk, d, active, amount FROM __TA
 -- A same-backend canary: identical snapshots alone do not prove connection reuse.
 CREATE VIEW __SCHEMA__.backend_a AS SELECT 1 AS nk, pg_backend_pid() AS backend_pid, transaction_timestamp() AS txn_started;
 CREATE VIEW __SCHEMA__.backend_b AS SELECT 1 AS nk, pg_backend_pid() AS backend_pid, transaction_timestamp() AS txn_started;
+
+-- Materialized views must use the stored rows, without automatic REFRESH.
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_orders AS SELECT nk, d, active, amount FROM __SCHEMA__.orders;
+CREATE UNIQUE INDEX ON __SCHEMA__.mv_orders (nk);
+CREATE MATERIALIZED VIEW __SCHEMA__."MV Same" AS SELECT * FROM __SCHEMA__.old_view;
+CREATE MATERIALIZED VIEW __TARGET_SCHEMA__.mv_orders AS SELECT * FROM __TARGET_SCHEMA__.new_view;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_bad_schema AS SELECT nk, d, active, amount::numeric(12,2) AS amount FROM __SCHEMA__.orders;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_unpopulated AS SELECT * FROM __SCHEMA__.old_view WITH NO DATA;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_empty AS SELECT * FROM __SCHEMA__.old_view WHERE false;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_empty_peer AS SELECT * FROM __SCHEMA__.old_view WHERE false;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_duplicates AS SELECT * FROM __SCHEMA__.old_view UNION ALL SELECT * FROM __SCHEMA__.old_view WHERE nk=1;
+CREATE TABLE __SCHEMA__.mv_refresh_input (nk integer, amount numeric);
+INSERT INTO __SCHEMA__.mv_refresh_input VALUES (1, 10);
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_stored AS SELECT * FROM __SCHEMA__.mv_refresh_input;
+UPDATE __SCHEMA__.mv_refresh_input SET amount = 20;
+CREATE VIEW __SCHEMA__.mv_live AS SELECT * FROM __SCHEMA__.mv_refresh_input;
+-- Metadata parity for a normal view and a materialized view with identical projections.
+CREATE TYPE __SCHEMA__.mv_enum AS ENUM ('one', 'two');
+CREATE DOMAIN __SCHEMA__.mv_amount AS numeric(12,2) NOT NULL CHECK (VALUE >= 0);
+CREATE DOMAIN __SCHEMA__.mv_nested AS __SCHEMA__.mv_amount;
+CREATE VIEW __SCHEMA__.mv_typed_view AS SELECT
+    1 AS nk, DATE '2026-10-25' AS d, 'one'::__SCHEMA__.mv_enum AS category,
+    12.30::__SCHEMA__.mv_amount AS amount, 4.50::__SCHEMA__.mv_nested AS nested,
+    ARRAY['one'::__SCHEMA__.mv_enum, NULL] AS categories,
+    ARRAY[1, 2, NULL] AS quantities, 'x'::varchar(12) COLLATE "C" AS txt,
+    10.50::numeric(10,2) AS price, NULL::text AS note,
+    ARRAY[2.00::__SCHEMA__.mv_amount, 3.00::__SCHEMA__.mv_amount] AS amounts;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_typed AS SELECT * FROM __SCHEMA__.mv_typed_view;

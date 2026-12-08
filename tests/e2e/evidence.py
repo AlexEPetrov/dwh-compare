@@ -101,9 +101,9 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
                                        (item["target_schema"], target_name))
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT c.oid, c.relkind FROM pg_catalog.pg_class c
+                    SELECT c.oid, c.relkind, c.relispopulated FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v')
+                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v', 'm')
                 """, (side_schema, side_table))
                 relation = cur.fetchone()
                 if relation is None:
@@ -125,12 +125,15 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
                 """, (relation[0],))
                 constraints = [{"name": name, "definition": definition} for name, definition in cur.fetchall()]
                 ident = sql.Identifier(side_schema, side_table)
-                cur.execute(sql.SQL("SELECT count(*) FROM {}").format(ident))
-                count = cur.fetchone()[0]
-                expressions = sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c["name"])) for c in columns)
-                cur.execute(sql.SQL("SELECT v FROM (SELECT ARRAY[{}]::text[] AS v FROM {}) q "
-                                    "ORDER BY pg_catalog.to_json(v)::text COLLATE \"C\" LIMIT %s").format(expressions, ident), (limit,))
-                rows = [row[0] for row in cur.fetchall()]
+                populated = relation[1] != "m" or relation[2]
+                count, rows = None, []
+                if populated:
+                    cur.execute(sql.SQL("SELECT count(*) FROM {}").format(ident))
+                    count = cur.fetchone()[0]
+                    expressions = sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c["name"])) for c in columns)
+                    cur.execute(sql.SQL("SELECT v FROM (SELECT ARRAY[{}]::text[] AS v FROM {}) q "
+                                        "ORDER BY pg_catalog.to_json(v)::text COLLATE \"C\" LIMIT %s").format(expressions, ident), (limit,))
+                    rows = [row[0] for row in cur.fetchall()]
                 # A readable CREATE TABLE skeleton derived from the live catalogs, not the fixture script.
                 def quoted(name):
                     return sql.Identifier(name).as_string(conn)
@@ -139,12 +142,17 @@ def fixture_snapshot(connections, schema: str, entries: list[dict], limit: int =
                                (" NOT NULL" if c["not_null"] else "") for c in columns]
                 definitions.extend("CONSTRAINT " + quoted(c["name"]) + " " + c["definition"] for c in constraints)
                 ddl = "CREATE TABLE " + ident.as_string(conn) + " (\n    " + ",\n    ".join(definitions) + "\n);"
-                kind = "VIEW" if relation[1] == "v" else "TABLE"
-                if kind == "VIEW":
+                kind = {"v": "VIEW", "m": "MATERIALIZED VIEW"}.get(relation[1], "TABLE")
+                if kind in {"VIEW", "MATERIALIZED VIEW"}:
                     cur.execute("SELECT pg_catalog.pg_get_viewdef(%s::oid, true)", (relation[0],))
-                    ddl = "CREATE VIEW " + ident.as_string(conn) + " AS\n" + cur.fetchone()[0].rstrip(";\n") + ";"
+                    ddl = "CREATE " + kind + " " + ident.as_string(conn) + " AS\n" + cur.fetchone()[0].rstrip(";\n")
+                    if not populated:
+                        ddl += "\nWITH NO DATA"
+                    ddl += ";"
                 item[side] = {"exists": True, "kind": kind, "columns": columns, "constraints": constraints, "ddl": ddl,
-                              "row_count": count, "rows": rows, "truncated": count > len(rows)}
+                              "row_count": count, "rows": rows, "truncated": count is not None and count > len(rows)}
+                if kind == "MATERIALIZED VIEW":
+                    item[side]["populated"] = populated
         tables.append(item)
     return {"scope": "Full synthetic fixture objects before CLI period/WHERE filters; registry selection is not applied.",
             "row_limit": limit, "tables": tables}
@@ -265,12 +273,15 @@ def fixture_panel(inv):
             if not info["exists"]:
                 parts.append("<p>Table does not exist on this side.</p>")
                 continue
-            shown = len(info["rows"])
-            parts.append(f"<p>{shown} of {info['row_count']} rows shown{' · truncated' if info['truncated'] else ''}</p>")
-            parts.append(html_table([c["name"] for c in info["columns"]], info["rows"]))
+            if info.get("populated") is False:
+                parts.append("<p>Materialized view is not populated (WITH NO DATA); rows cannot be read.</p>")
+            else:
+                shown = len(info["rows"])
+                parts.append(f"<p>{shown} of {info['row_count']} rows shown{' · truncated' if info['truncated'] else ''}</p>")
+                parts.append(html_table([c["name"] for c in info["columns"]], info["rows"]))
             parts.append("<details><summary>Object structure (DDL and catalog metadata)</summary>")
             if info.get("ddl"):
-                description = ("VIEW definition from live catalogs." if info.get("kind") == "VIEW" else
+                description = ("VIEW definition from live catalogs." if info.get("kind") in {"VIEW", "MATERIALIZED VIEW"} else
                                "CREATE TABLE skeleton from live catalogs; excludes indexes and storage settings.")
                 parts.append(f"<p>{description}</p><pre>{escape(info['ddl'])}</pre>")
             parts.append(html_table(["Column", "PostgreSQL type", "NOT NULL", "Default"],

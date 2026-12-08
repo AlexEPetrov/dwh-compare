@@ -153,3 +153,23 @@ def test_shared_snapshot_and_multiple_results_expectations():
     actual['shared_snapshot'] = False
     assert any(r[0] == 'shared_snapshot' and r[-1] == 'MISMATCH'
                for r in evidence.expectation_rows(expected, actual, {}, '', ''))
+
+
+def test_materialized_view_unpopulated_is_not_empty(tmp_path):
+    common = {'exists': True, 'kind': 'MATERIALIZED VIEW', 'columns': [
+        {'name': 'nk', 'type': 'integer', 'not_null': False, 'default': None}],
+        'constraints': [], 'rows': [], 'truncated': False}
+    snapshot = {'scope': 'Synthetic MATVIEW states', 'tables': [{
+        'schema': 'demo', 'table': 'mv_empty', 'target_table': 'mv_unpopulated',
+        'enabled': True,
+        'source': {**common, 'populated': True, 'row_count': 0,
+                   'ddl': 'CREATE MATERIALIZED VIEW demo.mv_empty AS SELECT 1 AS nk WHERE false;'},
+        'target': {**common, 'populated': False, 'row_count': None,
+                   'ddl': 'CREATE MATERIALIZED VIEW demo.mv_unpopulated AS SELECT 1 AS nk WITH NO DATA;'},
+    }]}
+    evidence.write_json(tmp_path / 'fixture-data.json', snapshot)
+    panel = evidence.fixture_panel(tmp_path)
+    assert panel.count('0 of 0 rows shown') == 1
+    assert 'not populated (WITH NO DATA)' in panel
+    assert '0 of None rows shown' not in panel
+    assert 'CREATE MATERIALIZED VIEW demo.mv_unpopulated' in panel
