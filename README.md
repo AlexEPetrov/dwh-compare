@@ -1,4 +1,4 @@
-# dwh-compare 0.2
+# dwh-compare
 
 Технический инструмент регрессионной проверки DWH: сравнивает результаты двух PostgreSQL (SOURCE ↔ TARGET), например после изменения ETL. Детерминированное сравнение, read-only подключение, CLI для автоматизации и интерактивный TUI для анализа расхождений.
 
@@ -74,6 +74,5 @@ tables:
 | [TUI](docs/tui.md) | Навигация, детализация, повторный запуск, экспорт, скриншот |
 | [Семантика сравнения](docs/comparison.md) | Типы, хеши, периоды, snapshots, статусы, ограничения |
 | [Тестирование проекта](docs/testing.md) | Unit, PostgreSQL, E2E, headless TUI |
-| [Миграция с 0.1](docs/migration.md) | Изменения конфигурации и отчётов |
 
 **[Интерактивный E2E-отчёт](https://alexepetrov.github.io/dwh-compare/index.html)** — тестовые данные, конфигурации, консольный вывод и фактические результаты. Для конкретной ветки и коммита используйте артефакт соответствующего [GitHub Actions run](https://github.com/AlexEPetrov/dwh-compare/actions).
