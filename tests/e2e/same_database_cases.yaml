@@ -1,0 +1,94 @@
+# Actual registry inputs and expected public output for the single-database CLI path.
+# Schema placeholders in expectations resolve to the temporary owned schema names.
+cases:
+  - id: same-db-equivalent-views
+    entry: {table: old_view, target_table: same_view, keys: [nk]}
+    exit: 0
+    status: PASS
+    tables: ['${E2E_SCHEMA}.old_view → ${E2E_SCHEMA}.same_view']
+    result: {status: ok, source_count: 4, target_count: 4, matched: 4, values_differ: 0, missing_in_source: 0, missing_in_target: 0}
+  - id: same-db-changed-view
+    entry: {table: old_view, target_table: 'New View', keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {status: differ, source_count: 4, target_count: 4, matched: 3, values_differ: 1, missing_in_source: 0, missing_in_target: 0, column_diff_counts: {active: 0, amount: 1, d: 0}}
+    sample_counts: {values_differ: 1}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-target-schema-only
+    entry: {table: orders, target_schema: '${E2E_TARGET_SCHEMA}', keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {source_count: 4, target_count: 4, matched: 3, values_differ: 1, missing_in_source: 0, missing_in_target: 0}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-target-schema-and-table
+    entry: {table: old_view, target_schema: '${E2E_TARGET_SCHEMA}', target_table: new_view, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {matched: 3, values_differ: 1}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-one-source-many-targets
+    entries:
+      - {table: old_view, target_table: same_view, keys: [nk], label: equivalent}
+      - {table: old_view, target_table: 'New View', keys: [nk], label: changed}
+    exit: 1
+    status: FAIL
+    tables: [equivalent, changed]
+    results:
+      - {table: equivalent, status: ok, matched: 4, values_differ: 0}
+      - {table: changed, status: differ, matched: 3, values_differ: 1}
+  - id: same-db-select-by-label
+    entries:
+      - {table: old_view, target_table: same_view, keys: [nk], label: equivalent}
+      - {table: old_view, target_table: 'New View', keys: [nk], label: changed}
+    args: [-t, changed]
+    exit: 1
+    status: FAIL
+    tables: [changed]
+    result: {matched: 3, values_differ: 1}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-missing-target-and-continue
+    entries:
+      - {table: old_view, target_table: nonexistent_view, keys: [nk], label: missing}
+      - {table: old_view, target_table: same_view, keys: [nk], label: equivalent}
+    exit: 2
+    status: ERROR
+    tables: [missing, equivalent]
+    results:
+      - {status: error, data_status: not_checked, source_count: null, target_count: null}
+      - {status: ok, matched: 4}
+    error_contains: 'target: ${E2E_SCHEMA}.nonexistent_view'
+  - id: same-db-schema-difference
+    entry: {table: old_view, target_table: bad_schema_view, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked, source_count: null, target_count: null}
+    schema_diffs: [[missing_in_source, extra]]
+  - id: same-db-period-and-where
+    entry: {table: old_view, target_table: scope_view, keys: [nk], date_column: d, where: active}
+    period: '2026-10-25'
+    exit: 1
+    status: FAIL
+    result: {source_count: 1, target_count: 1, matched: 0, values_differ: 1, missing_in_source: 0, missing_in_target: 0, date_column: d, where: active}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-sql-error-and-continue
+    entries:
+      - {table: old_view, target_table: 'New View', keys: [nk], where: nonexistent_column, label: broken}
+      - {table: old_view, target_table: same_view, keys: [nk], label: equivalent}
+    exit: 2
+    status: ERROR
+    tables: [broken, equivalent]
+    results:
+      - {status: error, data_status: not_checked}
+      - {status: ok, matched: 4}
+    error_contains: nonexistent_column
+  - id: same-db-one-backend
+    entry: {table: backend_a, target_table: backend_b, keys: [nk]}
+    exit: 0
+    status: PASS
+    result: {source_count: 1, target_count: 1, matched: 1, values_differ: 0}
+  - id: same-db-legacy-registry
+    entry: {table: orders, keys: [nk]}
+    exit: 0
+    status: PASS
+    tables: ['${E2E_SCHEMA}.orders']
+    result: {matched: 4, values_differ: 0}

@@ -120,13 +120,17 @@ def _run(tmp_path, case, env, connections=None):
     def snapshot():
         registry = yaml.safe_load(reg.read_text(encoding="utf-8"))
         entries = registry if isinstance(registry, list) else registry["tables"]
-        return fixture_snapshot(connections, env["E2E_SCHEMA"], entries)
+        return fixture_snapshot(connections, env["E2E_SCHEMA"], entries,
+                                target_schema=env.get("E2E_TARGET_SCHEMA"))
 
     # Only DB-backed tests supply the already-owned disposable fixture connections.
     expected = {k: case[k] for k in ("exit", "status", "result", "tables", "table_statuses",
-                                    "schema_diffs", "sample_counts", "sample_fields", "error_contains", "error") if k in case}
+                                    "schema_diffs", "sample_counts", "sample_fields", "error_contains", "error",
+                                    "results", "shared_snapshot") if k in case}
     if "error" in case:
         expected.update(exit=2, no_report=True)
+    if case.get("html"):
+        args.extend(["--html-out", str(tmp_path / "report.html")])
     proc = _cli(env, "run", "-c", cfg, "-r", reg, "-p", case.get("period", "all"),
                 "--json-out", full_path, "--json-summary", summary_path, *args,
                 fixture=snapshot if connections is not None else None, expected=expected)
@@ -179,6 +183,10 @@ def _assert_reports(proc, full_path, summary_path, case, env):
         assert len(rows) == 1
     first = rows[0]
     _subset(first, case.get("result", {}))
+    if "results" in case:
+        _subset(rows, case["results"], "results")
+    if "shared_snapshot" in case:
+        assert full["shared_snapshot"] is case["shared_snapshot"]
     if "error_contains" in case:
         assert case["error_contains"] in first["error"]
     if "schema_diffs" in case:

@@ -38,8 +38,9 @@ include columns not present in a given table). Unknown `include_columns` are err
 
 ## Run
 
-Use **only disposable databases**. The same source and target database is rejected by
-attempting to create an identical randomly named schema on both endpoints. The harness
+Use **only disposable databases**. The original two-database fixture rejects the same
+source and target database by attempting to create an identical randomly named schema on
+both endpoints. The dedicated single-database fixture is described below. The harness
 removes only schemas it successfully created. The shared-server case additionally creates
 and drops one randomly named database on the source server; the test role needs CREATEDB.
 The provided Docker/GitHub PostgreSQL services satisfy these requirements.
@@ -99,15 +100,15 @@ Capture is opt-in locally; ordinary pytest runs do not write the publication dir
 ### Input datasets and expected results in the browser
 
 With `DWH_COMPARE_E2E_ARTIFACTS` set, each database-backed CLI invocation
-captures live SOURCE and TARGET fixture tables before the CLI starts. The HTML
+captures live SOURCE and TARGET fixture objects before the CLI starts. The HTML
 scenario page shows full fixture rows (including duplicates, NULL, original numeric
 scale, technical/ignored fields), row counts, PostgreSQL types, constraints and a
-CREATE TABLE skeleton derived from catalog metadata. The raw snapshot is available
+CREATE TABLE skeleton or VIEW definition derived from catalog metadata. The raw snapshot is available
 as `fixture-data.json`. For clarity, these are **unfiltered inputs**: the CLI's
 period, WHERE, table selection and ignore rules are not reapplied to the snapshot.
 Disabled or missing tables are identified explicitly. Each side is limited to 200
 rows per table, with the full count and truncation indicator; all current fixtures
-fit. The capture only reads the schema owned by the disposable test harness,
+fit. The capture only reads schemas owned by the disposable test harness,
 using its existing connections (including the shared-server test's actual target).
 Do not use this capture for production data.
 
@@ -118,3 +119,32 @@ not a replacement for pytest's full assertions. Negative configuration and
 list-tables scenarios do not read database fixtures. The checked-in synthetic SQL
 files are also published under `fixtures/` for reproduction. The existing Actions
 artifact and GitHub Pages deployment automatically include the new files.
+
+## Single-database regression cases
+
+`same_database.sql`, `same_database_cases.yaml` and `test_same_database.py` exercise
+actual CLI comparisons with `target_schema` / `target_table` in one disposable
+PostgreSQL database. The dedicated fixture needs only the SOURCE DSN and owns two
+randomly named schemas; it does not connect to the configured TARGET DSN. Both
+explicit endpoints and shared-server configuration are tested.
+
+The cases cover equivalent and changed views, quoted identifiers, different schemas,
+one source with multiple targets, label selection, missing target, schema mismatch,
+period/WHERE, SQL-error recovery and a registry without target overrides. A dedicated
+canary uses `pg_backend_pid()` and `transaction_timestamp()` in both views to verify
+that the CLI actually reuses the backend/transaction, not just a reported flag.
+Every case checks exit code, JSON/summary parity, physical object names, shared
+snapshot and HTML. One case also compares the direct HTML export with offline JSON
+conversion. In the evidence browser, SOURCE/TARGET data and live VIEW definitions
+are captured separately; the original CLI HTML report is linked when it does not
+require credential redaction (otherwise the report is withheld rather than altering
+its CSP-protected content).
+
+```bash
+# Use a disposable PostgreSQL database; no second service is necessary for these cases.
+export DWH_COMPARE_TEST_SOURCE_DSN='host=127.0.0.1 port=55432 dbname=dwh_source user=compare password=compare_test'
+DWH_COMPARE_REQUIRE_E2E=1 .venv/bin/python -m pytest -v tests/e2e/test_same_database.py
+```
+
+The existing two-database fixture continues to reject aliased endpoints; the
+single-database tests use their own fixture and run automatically in `-m e2e`.
