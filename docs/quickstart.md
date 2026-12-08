@@ -87,12 +87,13 @@ UUID и время создания генерируются независим�
 mkdir -p artifacts
 ./dwh-compare.sh run -c config/config.yaml -r config/registry.yaml -t mart.orders -p all \
   --json-out artifacts/report.json --json-summary artifacts/summary.json \
+  --html-out artifacts/report.html \
   2>artifacts/stderr.txt | tee artifacts/stdout.txt
 rc=${PIPESTATUS[0]}
 echo "Exit code: $rc"
 ```
 
-Артефакты: `artifacts/stdout.txt` (консоль), `artifacts/stderr.txt` (логи), `artifacts/report.json` (полный отчёт с примерами расхождений), `artifacts/summary.json` (сводка). Для данного теста ожидается exit code `1`; это обнаруженное различие, а не ошибка выполнения.
+Артефакты: `artifacts/stdout.txt` (консоль), `artifacts/stderr.txt` (логи), `artifacts/report.json` (полный отчёт с примерами расхождений), `artifacts/summary.json` (сводка). `artifacts/report.html` — [автономный HTML-отчёт](html-report.md) для браузера. Для данного теста ожидается exit code `1`; это обнаруженное различие, а не ошибка выполнения.
 
 ## 4. Ожидаемый консольный вывод
 

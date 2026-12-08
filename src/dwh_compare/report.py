@@ -86,3 +86,16 @@ def write_json_summary(report: RunReport, path: str | Path) -> None:
         item["duplicate_sample_count"] = len(r.duplicate_samples)
         payload["results"].append(item)
     Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def read_report(path: str | Path) -> RunReport:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
+        raise ValueError("Expected a full DWH Compare JSON report")
+    if any(not isinstance(item, dict) or "samples" not in item or "duplicate_samples" not in item
+           for item in raw["results"]):
+        raise ValueError("A full report is required (use --json-out, not --json-summary)")
+    report = RunReport.model_validate(raw)
+    if len({r.table for r in report.results}) != len(report.results):
+        raise ValueError("Report contains duplicate table labels")
+    return report

@@ -17,6 +17,7 @@ from textual.widgets import (Button, DataTable, Footer, Header, Input, RichLog,
 
 from dwh_compare.models import AppConfig, RunReport, TableEntry, TableResult
 from dwh_compare.report import write_json, write_json_summary
+from dwh_compare.html_report import write_html
 from dwh_compare.tui.session import display_status, execute_comparison, parse_period, period_label
 
 
@@ -87,7 +88,8 @@ class CompareApp(App):
 
     def __init__(self, *, config: AppConfig | None = None, entries: Sequence[TableEntry] = (),
                  period: str = "yesterday", report: RunReport | None = None,
-                 json_out: str | None = None, json_summary: str | None = None):
+                 json_out: str | None = None, json_summary: str | None = None,
+                 html_out: str | None = None):
         super().__init__()
         if (config is None) == (report is None):
             raise ValueError("Choose either live configuration or a saved report")
@@ -98,7 +100,7 @@ class CompareApp(App):
         self.names = list(self.entries) if config is not None else list(self.results)
         self.selected = set(self.entries)
         self.initial_period = period if report is None else period_label(report.period)
-        self.auto_out, self.auto_summary = json_out, json_summary
+        self.auto_out, self.auto_summary, self.auto_html = json_out, json_summary, html_out
         self.run_active = False
         self.generation = 0
         self.stop_requested = Event()
@@ -149,8 +151,9 @@ class CompareApp(App):
                     with TabPane("Logs", id="logs-tab"):
                         yield RichLog(id="logs", wrap=True, markup=False, max_lines=1000)
         with Horizontal(id="export"):
-            yield Input(value=self.auto_out or "report.json", placeholder="Full JSON output path", id="report-path")
+            yield Input(value=self.auto_out or self.auto_html or "report.json", placeholder="Report output path", id="report-path")
             yield Button("Save JSON", id="save", disabled=self.report is None)
+            yield Button("Export HTML", id="export-html", disabled=self.report is None)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -367,7 +370,7 @@ class CompareApp(App):
             return
         actions = {"run": self.action_run_selected, "rerun": self._rerun_row, "toggle": self._toggle,
                    "stop": self.action_stop_run, "problems": self.action_filter_problems,
-                   "save": self.action_save_report}
+                   "save": self.action_save_report, "export-html": self.action_export_html}
         if event.button.id in actions:
             actions[event.button.id]()
 
@@ -413,7 +416,8 @@ class CompareApp(App):
             self.query_one(f"#{name}", Button).disabled = running or self.offline
         self.query_one("#period", Input).disabled = running or self.offline
         self.query_one("#stop", Button).disabled = not running
-        self.query_one("#save", Button).disabled = running or self.report is None
+        for name in ("save", "export-html"):
+            self.query_one(f"#{name}", Button).disabled = running or self.report is None
 
     def _start_comparison(self, entries: list[TableEntry]) -> None:
         if self.offline or self.run_active:
@@ -489,6 +493,8 @@ class CompareApp(App):
                     write_json(value, self.auto_out)
                 if self.auto_summary:
                     write_json_summary(value, self.auto_summary)
+                if self.auto_html:
+                    write_html(value, self.auto_html)
             except OSError as exc:
                 self.notify(f"Cannot write report: {exc}", severity="error")
         elif kind == "error":
@@ -514,11 +520,27 @@ class CompareApp(App):
             self.notify("Enter a JSON output path", severity="warning")
             return
         try:
+            path = str(Path(path).with_suffix(".json")) if Path(path).suffix.lower() in {".html", ".htm"} else path
             write_json(self.report, Path(path))
         except OSError as exc:
             self.notify(str(exc), severity="error")
         else:
             self.notify(f"Saved {path}")
+
+    def action_export_html(self) -> None:
+        if self.run_active or self.report is None:
+            return
+        path = self.query_one("#report-path", Input).value.strip()
+        if not path:
+            self.notify("Enter a report output path", severity="warning")
+            return
+        try:
+            output = Path(path).with_suffix(".html")
+            write_html(self.report, output)
+        except (OSError, ValueError) as exc:
+            self.notify(str(exc), severity="error")
+        else:
+            self.notify(f"Saved {output}")
 
     def action_quit(self) -> None:
         if self.run_active:

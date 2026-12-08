@@ -414,6 +414,7 @@ def render(base: Path) -> None:
     count_text = " · ".join(f"{n} {name}" for name, n in sorted(counts.items())) or "No scenarios captured"
     links = " · ".join(label for filename, label in (
         ("e2e-results.xml", "<a href='e2e-results.xml'>JUnit XML</a>"),
+        ("comparison-report.html", "<a href='comparison-report.html'>Comparison HTML report (synthetic data)</a>"),
         ("tui-overview.svg", "<a href='tui-overview.svg'>TUI Overview (synthetic data)</a>"),
         ("tui-diff.svg", "<a href='tui-diff.svg'>TUI Diffs (synthetic data)</a>"),
         ("tui.svg", "<a href='tui.svg'>TUI screenshot (synthetic data)</a>"),

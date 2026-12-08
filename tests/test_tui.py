@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from textual.widgets import DataTable, Input, TabbedContent
+from textual.widgets import Button, DataTable, Input, TabbedContent
 
 from dwh_compare.models import AppConfig, ColumnDiff, RowDiff, RunReport, TableEntry, TableResult
 from dwh_compare.report import write_json, write_json_summary
@@ -93,6 +93,10 @@ def test_offline_navigation_filter_and_save(tmp_path, monkeypatch):
             app.query_one("#report-path", Input).value = str(path)
             app.action_save_report()
             assert read_report(path).results[0].warnings == ["Unsupported type: point"]
+            await pilot.click("#export-html")
+            await pilot.pause()
+            assert "250" in path.with_suffix(".html").read_text(encoding="utf-8")
+            assert read_report(path).status == "FAIL"
     asyncio.run(check())
 
 
@@ -122,7 +126,8 @@ def test_live_worker_progress_and_rerun_never_mix_reports(tmp_path, monkeypatch)
         return _report(*results)
     monkeypatch.setattr("dwh_compare.tui.app.execute_comparison", fake)
     output = tmp_path / "report.json"
-    app = CompareApp(config=_config(), entries=entries, period="all", json_out=str(output))
+    app = CompareApp(config=_config(), entries=entries, period="all", json_out=str(output),
+                     html_out=str(output.with_suffix(".html")))
 
     async def check():
         async with app.run_test(size=(150, 45)) as pilot:
@@ -131,17 +136,21 @@ def test_live_worker_progress_and_rerun_never_mix_reports(tmp_path, monkeypatch)
                 app.action_run_selected()
                 await _until(pilot, lambda: "mart.orders" in app.results)
                 assert app.run_active and app.report is None
+                assert app.query_one("#export-html", Button).disabled
+                assert not output.with_suffix(".html").exists()
                 assert "mart.customers" not in app.results
                 release.set()
                 await _until(pilot, lambda: not app.run_active)
                 assert len(app.report.results) == 2
                 assert len(read_report(output).results) == 2
+                assert "mart.customers" in output.with_suffix(".html").read_text(encoding="utf-8")
                 app.focus_name = "mart.orders"
                 app._rerun_row()
                 await _until(pilot, lambda: not app.run_active)
                 assert runs == [["mart.orders", "mart.customers"], ["mart.orders"]]
                 assert [r.table for r in app.report.results] == ["mart.orders"]
                 assert [r.table for r in read_report(output).results] == ["mart.orders"]
+                assert "mart.customers" not in output.with_suffix(".html").read_text(encoding="utf-8")
             finally:
                 release.set()
     asyncio.run(check())
