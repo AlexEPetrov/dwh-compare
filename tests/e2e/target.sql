@@ -26,3 +26,6 @@ ALTER DOMAIN __SCHEMA__.different_domain DROP CONSTRAINT domain_check;
 ALTER DOMAIN __SCHEMA__.different_domain ADD CONSTRAINT domain_check CHECK (VALUE > 0);
 ALTER TABLE __SCHEMA__.mixed_types ALTER COLUMN shape TYPE text USING shape::text;
 UPDATE __SCHEMA__.mixed_types SET amount=11, shape='changed' WHERE nk=1;
+
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_clean AS SELECT * FROM __SCHEMA__.clean;
+CREATE MATERIALIZED VIEW __SCHEMA__.mv_custom_types AS SELECT * FROM __SCHEMA__.custom_types;

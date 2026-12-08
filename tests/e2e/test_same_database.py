@@ -123,6 +123,19 @@ def test_same_database_cli(tmp_path, same_database, case):
             assert captured["source"]["rows"] != captured["target"]["rows"]
         if case["id"] == "same-db-missing-target-and-continue":
             assert evidence["tables"][0]["target"] == {"exists": False}
+        if case["id"] == "same-db-matview-changed-cross-schema":
+            captured = evidence["tables"][0]
+            for side in ("source", "target"):
+                assert captured[side]["kind"] == "MATERIALIZED VIEW"
+                assert captured[side]["populated"] is True
+                assert "CREATE MATERIALIZED VIEW" in captured[side]["ddl"]
+                assert captured[side]["row_count"] == 4
+            assert captured["source"]["rows"] != captured["target"]["rows"]
+        if case["id"] == "same-db-matview-unpopulated-and-continue":
+            captured = evidence["tables"][0]["target"]
+            assert captured["kind"] == "MATERIALIZED VIEW"
+            assert captured["populated"] is False and captured["row_count"] is None
+            assert captured["rows"] == [] and "WITH NO DATA" in captured["ddl"]
         meta = json.loads((inv / "invocation.json").read_text(encoding="utf-8"))
         if "html_omitted" not in meta:
             assert (inv / "comparison-report.html").read_bytes() == html_path.read_bytes()

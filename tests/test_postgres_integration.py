@@ -281,3 +281,47 @@ def test_target_schema_and_table_in_different_databases(pair):
             assert entry.target_full_name in Path('result.html').read_text()
     finally:
         pair.execute(1, 'DROP SCHEMA {schema}_target CASCADE')
+
+
+def test_materialized_view_metadata_requires_select_and_schema_usage(pair):
+    """Exercise real ACLs using an isolated NOLOGIN role on the disposable source."""
+    from dwh_compare.db import connect_pair
+    from dwh_compare.comparator import run_comparison
+
+    source = pair.config().source_db
+    cfg = AppConfig(source=source, target=source)
+    with connect_pair(cfg) as (conn, _):
+        with conn.cursor() as cur:
+            cur.execute("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user")
+            if not cur.fetchone()[0]:
+                pytest.skip("Materialized-view ACL test needs a disposable superuser")
+    role = f"cmp_role_{uuid4().hex}"
+    pair.execute(0, "CREATE MATERIALIZED VIEW {schema}.mv_a AS SELECT 1 AS nk, 10 AS amount")
+    pair.execute(0, "CREATE MATERIALIZED VIEW {schema}.mv_b AS SELECT 1 AS nk, 10 AS amount")
+    entry = pair.entry('mv_a', target_table='mv_b', keys=['nk'])
+    # The role name is generated locally (ASCII letters/digits), not input from YAML.
+    pair.execute(0, f"CREATE ROLE {role} NOLOGIN")
+    try:
+        pair.execute(0, "GRANT USAGE ON SCHEMA {schema} TO " + role)
+        pair.execute(0, "GRANT SELECT ON {schema}.mv_a TO " + role)
+        pair.execute(0, "GRANT SELECT (nk) ON {schema}.mv_b TO " + role)
+
+        def compare_as_reader():
+            with connect_pair(cfg) as (src, tgt):
+                with src.cursor() as cur:
+                    cur.execute(f"SET LOCAL ROLE {role}")
+                return run_comparison(src, tgt, [entry], cfg, None).results[0]
+
+        result = compare_as_reader()
+        assert result.status == 'error' and result.data_status == 'not_checked'
+        assert 'Insufficient column visibility' in result.error and 'amount' in result.error
+        pair.execute(0, "GRANT SELECT ON {schema}.mv_b TO " + role)
+        result = compare_as_reader()
+        assert result.status == 'ok' and result.matched == 1
+        pair.execute(0, "REVOKE USAGE ON SCHEMA {schema} FROM " + role)
+        result = compare_as_reader()
+        assert result.status == 'error' and result.data_status == 'not_checked'
+    finally:
+        # Only this newly-created disposable role and its grants are removed.
+        pair.execute(0, f"DROP OWNED BY {role}")
+        pair.execute(0, f"DROP ROLE {role}")

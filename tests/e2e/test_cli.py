@@ -208,7 +208,13 @@ def test_cli_database_case(tmp_path, databases, case):
     env = base_env.copy()
     for name in case.get("unset_env", []):
         env.pop(name, None)
-    _assert_reports(*_run(tmp_path, case, env, connections), case, env)
+    report = _assert_reports(*_run(tmp_path, case, env, connections), case, env)
+    if case["id"].startswith("matview-cross-db-"):
+        html = (tmp_path / "report.html").read_text(encoding="utf-8")
+        name = f"{env['E2E_SCHEMA']}.{case['entry']['table']}"
+        assert report["results"][0]["source_object"] == name
+        assert report["results"][0]["target_object"] == name
+        assert name in html
     # Test the evidence itself against known fixture rows and live catalog differences.
     evidence_dir = CURRENT_CASE.get()
     if evidence_dir is not None:

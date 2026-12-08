@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from dwh_compare.html_report import render_html, write_html
+from dwh_compare.html_report import _group_missing, render_html, write_html
 from dwh_compare.models import ColumnDiff, DuplicateKey, Period, RowDiff, RunReport, SchemaDiff, TableResult
 from dwh_compare.report import read_report, write_json, write_json_summary
 
@@ -43,7 +43,29 @@ def sample_report():
     return RunReport(started_at=now, finished_at=now, period=Period.parse("2026-12-07"),
         source_snapshot={"database": "dwh_prod", "snapshot": "1:1:", "transaction_time": now.isoformat()},
         target_snapshot={"database": "dwh_test", "snapshot": "2:2:", "transaction_time": now.isoformat()},
-        results=[changed, clean, schema, duplicates, skipped])
+        results=[changed, clean, schema, duplicates, skipped, key_change_example()])
+
+
+def key_change_example():
+    """Equal non-key values are evidence of a group, never a match."""
+    def missing(status, contract, day, payload, count=1):
+        return RowDiff(status=status, count=count, key={"contract": contract, "date": day},
+                       columns=[ColumnDiff(column=k, **{"source" if status == "missing_in_target" else "target": v})
+                                for k, v in payload.items()])
+
+    gas = {"volume": "1000", "price": "450", "currency": "RUB", "note": None}
+    oil = {"volume": "2000", "price": "710", "currency": "USD", "note": ""}
+    return TableResult(table="mart.contracts", status="differ", mode="unique_key", schema_status="pass",
+        data_status="fail", source_count=102, target_count=102, matched=99, values_differ=0,
+        missing_in_target=3, missing_in_source=3, key_columns=["contract", "date"],
+        compared_columns=list(gas), samples=[
+            missing("missing_in_target", "C001", "2026-12-07", gas),
+            missing("missing_in_source", "C001", "2026-12-08", gas),
+            missing("missing_in_target", "C002", "2026-12-07", oil),
+            missing("missing_in_target", "C003", "2026-12-07", oil),
+            missing("missing_in_source", "C002", "2026-12-08", oil),
+            missing("missing_in_source", "C003", "2026-12-08", oil),
+        ])
 
 
 class Scan(HTMLParser):
@@ -90,7 +112,8 @@ def test_html_full_report_and_example_artifact(tmp_path):
     assert '<tr><td>Only SOURCE</td><td>1</td><td>1</td></tr>' in html
     assert '<script>alert(1)</script>' not in html
     assert 'unsafe-inline' not in html
-    assert '<details id="table-1" class="table-detail" open>' in html
+    assert html.count('class="table-detail" open>') == 1
+    assert '<details id="table-6" class="table-detail" open>' in html
     assert '<details id="table-2" class="table-detail">' in html
     # Existing CI uploads this directory; publish only this synthetic report.
     if artifact_dir := os.getenv("DWH_COMPARE_E2E_ARTIFACTS"):
@@ -169,3 +192,84 @@ def test_cli_offline_export_and_run(tmp_path, monkeypatch):
                                      "--json-out", str(full), "--html-out", str(html)])
     assert result.exit_code == report.exit_code(), result.output
     assert html.read_text(encoding="utf-8") == render_html(read_report(full))
+
+
+def test_compact_groups_identical_complete_payload_without_pairing():
+    r = key_change_example()
+    original = r.model_dump_json()
+    groups, rest = _group_missing(r)
+    assert [len(g) for g in groups] == [2, 4]
+    assert not rest
+    # Counts are occurrences, not just the number of examples or inferred matches.
+    r.samples[2].count = 7
+    groups, rest = _group_missing(r)
+    assert sum(s.count for s in groups[1] if s.status == "missing_in_target") == 8
+    r.samples[2].count = 1
+    report = sample_report()
+    report.results = [r]
+    html = render_html(report)
+    assert r.model_dump_json() == original
+    assert html.count("Same payload · 4 fields") == 2
+    assert "1 Only SOURCE / 1 Only TARGET occurrences" in html
+    assert "2 Only SOURCE / 2 Only TARGET occurrences" in html
+    assert "Common key fields: contract" in html
+    assert "no row pairing inferred" in html
+    assert "Show common payload (4 columns)" in html
+    assert '<tr><td>Only SOURCE</td><td>3</td><td>3</td></tr>' in html
+    assert '<tr><td>Only TARGET</td><td>3</td><td>3</td></tr>' in html
+    assert html.count('<article class="filter-example"') == 8  # 2 groups + 6 original examples
+    assert 'Detailed · original examples' in html
+
+
+def test_groups_refuse_partial_empty_unkeyed_or_different_payloads():
+    r = key_change_example()
+    r.samples = r.samples[:2]
+    # A forged/common digest must not create a group with unequal values.
+    r.samples[0].source_hash = r.samples[1].target_hash = "same"
+    r.samples[1].columns[-1].target = "NULL"
+    assert _group_missing(r) == ([], r.samples)
+    r.samples[1].columns[-1].target = ""
+    assert _group_missing(r) == ([], r.samples)
+    r.samples[1].columns[-1].target = None
+    assert len(_group_missing(r)[0]) == 1
+    r.samples[1].columns.pop()
+    assert _group_missing(r) == ([], r.samples)
+    r.samples[0].columns = r.samples[1].columns = []
+    r.compared_columns = []
+    assert _group_missing(r) == ([], r.samples)
+    r = key_change_example()
+    r.key_columns = []
+    assert _group_missing(r) == ([], r.samples)
+
+
+def test_groups_escaping_and_unequal_multiplicity():
+    r = key_change_example()
+    r.samples = r.samples[:2]
+    r.samples[0].count = 9
+    r.samples[0].key["date"] = '" onmouseover="bad'
+    r.samples[0].columns[0].source = r.samples[1].columns[0].target = "<img src=x>"
+    report = sample_report()
+    report.results = [r]
+    html = render_html(report)
+    scan = Scan(html)
+    assert "img" not in scan.tags
+    assert "9 Only SOURCE / 1 Only TARGET occurrences" in html
+    assert "<img src=x>" in "".join(scan.text)
+    assert not any(x == "<img src=x>" for x in scan.tags)
+
+
+def test_focus_first_issue_and_empty_warning():
+    report = sample_report()
+    report.results = [TableResult(table="empty", status="ok", data_status="pass", source_count=0, target_count=0),
+                      TableResult(table="error", status="error", error="failed"),
+                      TableResult(table="clean", status="ok", data_status="pass", source_count=1, target_count=1)]
+    html = render_html(report)
+    assert html.count('class="table-detail" open>') == 1
+    assert '<details id="table-2" class="table-detail" open>' in html
+    assert 'id="problems" checked' in html
+    assert 'data-detail="table-1" data-problem="true"' in html
+    assert 'data-detail="table-3" data-problem="false"' in html
+    assert '<details class="run-meta">' in html
+    assert 'Empty selection (0/0)' in html
+    report.results = [report.results[-1]]
+    assert 'id="problems" checked' not in render_html(report)

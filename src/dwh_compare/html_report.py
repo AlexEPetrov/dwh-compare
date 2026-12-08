@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from base64 import b64encode
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 from html import escape
 import json
 from pathlib import Path
 from typing import Any
 
-from dwh_compare.models import RunReport, TableResult
+from dwh_compare.models import RowDiff, RunReport, TableResult
 
 
 _STATUS = {"ok": "PASS", "differ": "FAIL", "error": "ERROR", "skipped": "SKIP"}
@@ -67,6 +67,107 @@ def _details(title: str, body: str, *, opened: bool = False) -> str:
     return f'<details{" open" if opened else ""}><summary>{_text(title)}</summary>{body}</details>'
 
 
+def _payload(sample: RowDiff, result: TableResult) -> dict[str, Any] | None:
+    """Only group complete, nonempty payloads of keyed missing examples.
+
+    Never infer a counterpart from a hash, a partial sample or an empty payload.
+    """
+    if (not result.key_columns or set(sample.key) != set(result.key_columns)
+            or set(result.key_columns) & set(result.compared_columns)):
+        return None
+    if sample.status not in ("missing_in_target", "missing_in_source"):
+        return None
+    values = {c.column: c.source if sample.status == "missing_in_target" else c.target
+              for c in sample.columns}
+    if (not values or len(values) != len(sample.columns) or set(values) != set(result.compared_columns)
+            or any(v is not None and not isinstance(v, str) for v in (*values.values(), *sample.key.values()))):
+        return None
+    return values
+
+
+def _signature(values: dict[str, Any]) -> str:
+    # The report stores canonical strings and true NULL. JSON framing avoids
+    # separator ambiguities and distinguishes NULL from "NULL" and "".
+    return json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sample_attrs(samples: list[RowDiff]) -> str:
+    keys = " ".join(json.dumps(s.key, ensure_ascii=False) for s in samples)
+    kinds = " ".join(sorted({s.status for s in samples}))
+    return f'class="filter-example" data-key="{_text(keys)}" data-kind="{_text(kinds)}"'
+
+
+def _group_missing(result: TableResult) -> tuple[list[list[RowDiff]], list[RowDiff]]:
+    candidates: dict[str, list[tuple[int, RowDiff]]] = defaultdict(list)
+    for i, sample in enumerate(result.samples):
+        values = _payload(sample, result)
+        if values is not None:
+            candidates[_signature(values)].append((i, sample))
+    groups = []
+    grouped = set()
+    for bucket in candidates.values():
+        if {sample.status for _, sample in bucket} == {"missing_in_target", "missing_in_source"}:
+            groups.append([sample for _, sample in bucket])
+            grouped.update(i for i, _ in bucket)
+    return groups, [sample for i, sample in enumerate(result.samples) if i not in grouped]
+
+
+def _common_group(samples: list[RowDiff], result: TableResult) -> str:
+    source = sum(s.count for s in samples if s.status == "missing_in_target")
+    target = sum(s.count for s in samples if s.status == "missing_in_source")
+    payload = _payload(samples[0], result)
+    assert payload is not None
+    common = [k for k in result.key_columns if len({_signature({k: s.key[k]}) for s in samples}) == 1]
+    varying = [k for k in result.key_columns if k not in common]
+    common_text = ('<p class="muted">Common key fields: ' + _key({k: samples[0].key[k] for k in common}) + '</p>') if common else ''
+    rows = [_row(_KINDS[s.status], _metric(s.count), *(_value(s.key[k]) for k in varying))
+            for s in sorted(samples, key=lambda s: s.status != "missing_in_target")]
+    return (f'<article {_sample_attrs(samples)}><div class="group-title">'
+            f'<strong>Same payload · {len(payload)} fields</strong> '
+            f'<span class="muted">{source} Only SOURCE / {target} Only TARGET occurrences</span></div>' + common_text +
+            _table(("Side", "Count", *(_text(k) for k in varying)), rows, attrs='class="key-diff"') +
+            _details(f"Show common payload ({len(payload)} columns)", _table(("Column", "Value"),
+                     [_row(_text(k), _value(v)) for k, v in sorted(payload.items())])) +
+            '<p class="muted group-note">Equal non-key values in saved examples; no row pairing inferred.</p></article>')
+
+
+def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> str:
+    if not samples:
+        return ''
+    keys = list(dict.fromkeys([*result.key_columns, *(k for s in samples for k in s.key)]))
+    columns = list(dict.fromkeys([*result.compared_columns, *(c.column for s in samples for c in s.columns)]))
+    rows = []
+    for sample in samples:
+        vals = {c.column: c.source if status == "missing_in_target" else c.target for c in sample.columns}
+        def cell(mapping, name):
+            return _value(mapping[name]) if name in mapping else '<span class="muted">Not saved</span>'
+        rows.append(f'<tr {_sample_attrs([sample])}>' + ''.join(f'<td>{v}</td>' for v in (
+            _metric(sample.count), *(cell(sample.key, k) for k in keys), *(cell(vals, k) for k in columns))) + '</tr>')
+    return (f'<h4>{_KINDS[status]} · {sum(s.count for s in samples)} saved occurrences</h4>' +
+            _table(("Count", *(_text(k) for k in keys), *(_text(k) for k in columns)), rows, attrs='class="missing"'))
+
+
+def _compact_samples(result: TableResult) -> str:
+    groups, rest = _group_missing(result)
+    changed = [s for s in rest if s.status == "values_differ"]
+    body = []
+    if changed:
+        # One table of changed fields instead of one card per row.
+        rows = []
+        for sample in changed:
+            for i, col in enumerate(sample.columns or [None]):
+                cells = (_key(sample.key) if i == 0 else '', _metric(sample.count) if i == 0 else '',
+                         _text(col.column) if col else 'No field details saved',
+                         _value(col.source) if col else '—', _value(col.target) if col else '—')
+                rows.append(f'<tr {_sample_attrs([sample])}>' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
+        body.append('<h4>Changed fields</h4>' + _table(("Key", "Count", "Column", "SOURCE", "TARGET"), rows, attrs='class="changed-fields"'))
+    if groups:
+        body.append('<h4>Missing records with identical non-key values</h4>' + ''.join(_common_group(g, result) for g in groups))
+    for status in ("missing_in_target", "missing_in_source"):
+        body.append(_missing_table([s for s in rest if s.status == status], result, status))
+    return ''.join(body)
+
+
 def _samples(result: TableResult) -> str:
     counts = Counter()
     for sample in result.samples:
@@ -77,31 +178,61 @@ def _samples(result: TableResult) -> str:
         _row(_KINDS[k], str(counts[k]), _metric(totals[k])) for k in _KINDS])
     body = ('<p class="muted">Saved examples only; this is not necessarily the full diff. '
             'Multiplicity is counted separately from the number of examples.</p>' + coverage)
-    for i, sample in enumerate(result.samples, 1):
-        kind = _KINDS[sample.status]
-        # Values omitted by the engine must not be reconstructed from the other side.
-        rows = []
-        for col in sample.columns:
-            rows.append(_row(_text(col.column), _value(col.source, sample.status == "missing_in_source"),
-                             _value(col.target, sample.status == "missing_in_target")))
-        body += (f'<article class="sample"><h4>{i}. {_text(kind)} · ×{_text(sample.count)}</h4>'
-                 f'<p class="key">Key: {_key(sample.key)}</p>' +
-                 _table(("Column", "SOURCE", "TARGET"), rows, attrs='class="diff"') + '</article>')
     if not result.samples:
-        body += '<p class="muted">No row examples were saved.</p>'
-    return body
+        return body + '<p class="muted">No row examples were saved.</p>'
+    body += ('<div class="toolbar example-controls"><label>Filter keys <input type="search" class="key-filter" '
+             'placeholder="Key name or value"></label><label>Kind <select class="kind-filter">'
+             '<option value="">All</option><option value="values_differ">Changed</option>'
+             '<option value="missing_in_target">Only SOURCE</option><option value="missing_in_source">Only TARGET</option>'
+             '</select></label><span class="muted">Groups stay intact; coverage above is unfiltered.</span></div>')
+    raw = []
+    for i, sample in enumerate(result.samples, 1):
+        rows = [_row(_text(col.column), _value(col.source, sample.status == "missing_in_source"),
+                     _value(col.target, sample.status == "missing_in_target")) for col in sample.columns]
+        raw.append(f'<article {_sample_attrs([sample])}><h4>{i}. {_KINDS[sample.status]} · ×{_text(sample.count)}</h4>'
+                   f'<p class="key">Key: {_key(sample.key)}</p>' +
+                   _table(("Column", "SOURCE", "TARGET"), rows, attrs='class="diff"') + '</article>')
+    return (body + '<div class="compact-view">' + _compact_samples(result) +
+            '</div><details class="raw-view"><summary>Detailed · original examples</summary>' + ''.join(raw) + '</details>')
 
 
-def _detail(result: TableResult, i: int) -> str:
+def _empty(result: TableResult) -> bool:
+    return result.data_status == "pass" and result.source_count == result.target_count == 0
+
+
+def _problem(result: TableResult) -> bool:
+    return result.status != "ok" or bool(result.warnings) or _empty(result)
+
+
+def _reason(result: TableResult) -> str:
+    if result.status in ("error", "skipped"):
+        return (result.error or _STATUS[result.status])[:180] + (" …" if len(result.error or "") > 180 else "")
+    if result.schema_status == "fail":
+        cols = ', '.join(dict.fromkeys(d.column or d.kind for d in result.schema_diffs))
+        return f"Schema differs ({len(result.schema_diffs)})" + (f": {cols}" if cols else '')
+    if result.data_status == "invalid_key":
+        return f"Non-unique key · SOURCE {result.source_duplicate_keys}, TARGET {result.target_duplicate_keys}"
+    reasons = [f"{n} {name}" for name, n in (("changed", result.values_differ),
+               ("Only SOURCE", result.missing_in_target), ("Only TARGET", result.missing_in_source)) if n]
+    if result.column_diff_counts:
+        cols = sorted(((c, n) for c, n in result.column_diff_counts.items() if n), key=lambda p: (-p[1], p[0]))
+        if cols:
+            reasons.append("fields: " + ', '.join(c for c, _ in cols[:3]) + (" …" if len(cols) > 3 else ""))
+    if result.warnings:
+        reasons.append(f"{len(result.warnings)} warning(s)")
+    if _empty(result):
+        reasons.append("Empty selection (0/0)")
+    return " · ".join(reasons) or (result.error or ("No differences" if result.status == "ok" else _STATUS[result.status]))
+
+
+def _detail(result: TableResult, i: int, *, opened: bool = False) -> str:
     status = _STATUS[result.status]
-    problem = result.status != "ok" or bool(result.warnings)
     summary = _dl((
         ("SOURCE object", _metric(result.source_object)), ("TARGET object", _metric(result.target_object)),
         ("Mode", _metric(result.mode)), ("Schema", _text(result.schema_status)),
         ("Data", _text(result.data_status)), ("Duration (s)", _metric(result.duration_seconds)),
         ("SOURCE rows", _metric(result.source_count)), ("TARGET rows", _metric(result.target_count)),
-        ("Exact matches", _metric(result.matched)), ("Changed", _metric(result.values_differ)),
-        ("Only SOURCE", _metric(result.missing_in_target)), ("Only TARGET", _metric(result.missing_in_source)),
+        ("Exact matches", _metric(result.matched)),
     ))
     notes = ''
     if result.error:
@@ -135,14 +266,21 @@ def _detail(result: TableResult, i: int) -> str:
         (f"Ignored columns ({len(result.ignored_columns)})", _list(result.ignored_columns)),
         (f"Skipped columns ({len(result.skipped_columns)})", _list(result.skipped_columns)),
     ))
-    return (f'<details id="table-{i}" class="table-detail"{" open" if problem else ""}>'
+    row_section = _details(f"Row differences (examples: {len(result.samples)})", _samples(result),
+                           opened=bool(result.samples) or result.data_status == "fail")
+    schema_section = _details(f"Schema differences ({len(result.schema_diffs)})", schema, opened=bool(result.schema_diffs))
+    dup_section = _details("Duplicate keys", duplicates, opened=bool(result.source_duplicate_keys or result.target_duplicate_keys))
+    changed_section = _details("Changed columns", changes, opened=bool(stats and any(stats.values())))
+    sections = [changed_section, row_section, schema_section, dup_section]
+    if result.schema_status == "fail":
+        sections = [schema_section, changed_section, row_section, dup_section]
+    elif result.data_status == "invalid_key":
+        sections = [dup_section, schema_section, changed_section, row_section]
+    return (f'<details id="table-{i}" class="table-detail"{" open" if opened else ""}>'
             f'<summary>{_badge(status)} <strong>{_text(result.table)}</strong>'
             f'{" · warnings" if result.warnings else ""}</summary><div class="detail-body">'
-            + notes + summary + _details("Changed columns", changes, opened=bool(stats))
-            + _details(f"Row differences (examples: {len(result.samples)})", _samples(result), opened=bool(result.samples))
-            + _details(f"Schema differences ({len(result.schema_diffs)})", schema, opened=bool(result.schema_diffs))
-            + _details("Duplicate keys", duplicates, opened=bool(result.source_duplicate_keys or result.target_duplicate_keys))
-            + _details("Comparison scope", scope) + '</div></details>')
+            + notes + '<p class="reason">' + _text(_reason(result)) + '</p>' + ''.join(sections)
+            + _details("Comparison scope and table metrics", summary + scope) + '</div></details>')
 
 
 _STYLE = """
@@ -152,21 +290,38 @@ main{max-width:1440px;margin:auto;padding:28px}h1,h2,h3,h4{line-height:1.25}h1{m
 header,.panel,.table-detail{background:white;border:1px solid var(--line);border-radius:10px;padding:20px;margin-bottom:14px}
 .muted{color:var(--muted)}.badge{display:inline-block;font-size:12px;font-weight:750;border-radius:6px;padding:3px 9px;background:#e5eaf0;white-space:nowrap}
 .pass{background:#d8f3e3;color:#12613b}.fail,.error{background:#fce2e2;color:#982a2a}.skip,.incomplete,.warning{background:#fff1d3;color:#78520a}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin:16px 0}.card{padding:12px;border:1px solid var(--line);border-radius:8px}.card strong{display:block;font-size:25px}
 dl{display:grid;grid-template-columns:minmax(130px,210px) minmax(0,1fr);gap:5px 12px;margin:10px 0}dt{font-weight:650;color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}th{background:#edf2f7;font-size:13px}tbody tr:nth-child(even){background:#fafbfd}th button{font:inherit;font-weight:700;border:0;background:transparent;color:inherit;cursor:pointer;text-align:left;padding:0}tbody td{min-width:45px}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:12px 0}input[type=search]{padding:8px;border:1px solid #aebdcd;border-radius:5px;font:inherit;min-width:220px}button{font:inherit;cursor:pointer}summary{cursor:pointer;font-weight:650;overflow-wrap:anywhere}details details{border-top:1px solid var(--line);margin:14px 0;padding-top:10px}.detail-body{padding-top:8px}.sample{border:1px solid var(--line);padding:12px;border-radius:6px;margin:12px 0}.key{overflow-wrap:anywhere}.diff td:nth-child(2){background:#fff3f3}.diff td:nth-child(3){background:#ecf8f0}.diff td{width:40%}.diff td:first-child{width:20%}.value{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.92em}.null,.absent{font-style:italic;color:var(--muted)}.notice{padding:10px;border-radius:5px;overflow-wrap:anywhere;white-space:pre-wrap}.snapshot{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}.snapshot h3{margin:8px 0}.snapshot dl{grid-template-columns:110px minmax(0,1fr)}
 [hidden]{display:none!important}footer{font-size:13px;color:var(--muted)}
 @media(max-width:640px){main{padding:12px}header,.panel,.table-detail{padding:12px}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}}
 @media print{body{background:white;font-size:10pt}main{max-width:none;padding:0}header,.panel,.table-detail{padding:8px;border-color:#bbb}.toolbar,footer a{display:none!important}.scroll{overflow:visible}thead{display:table-header-group}tr,h2,h3,h4,summary{break-inside:avoid}summary{break-after:avoid}table{table-layout:fixed}th,td{padding:4px;min-width:0}th{font-size:9pt}.value{font-size:9pt}.table-detail[hidden]{display:block!important}tr[hidden]{display:table-row!important}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
+@media(max-width:700px){#overview thead{display:none}#overview tbody,#overview tr,#overview td{display:block}#overview tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;border-bottom:1px solid var(--line);padding:8px 0}#overview td{border:0;padding:4px;min-width:0!important;text-align:left!important}#overview td:nth-child(-n+3){grid-column:1/-1}#overview td:nth-child(n+4)::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}.toolbar input[type=search]{min-width:0;width:100%}.detail-nav h2{flex-basis:100%}.changed-fields{min-width:480px}.headline h1{font-size:21px}}
+@media print{.detail-nav button,.run-meta>summary,.raw-view>summary{display:none!important}.filter-example[hidden]{display:table-row!important}article.filter-example[hidden]{display:block!important}.missing{width:100%;min-width:0}.missing td{min-width:0;max-width:none}.raw-view:not([open]){display:none!important}body:not(.detailed) .raw-view{display:none!important}.table-detail:not([open]){padding:8px}.table-detail{break-inside:auto}.table-detail .scroll{overflow:visible}#overview thead{display:table-header-group}#overview tbody{display:table-row-group}#overview tr{display:table-row}#overview td{display:table-cell}#overview td::before{content:none!important}}
+
 """
 _SCRIPT = """
 const search=document.getElementById('search'), problems=document.getElementById('problems');
-const rows=document.querySelector('#overview tbody'), details=document.querySelectorAll('.table-detail');
-function filter(){const q=search.value.toLowerCase();let n=0;
- for(const row of rows.rows){const hide=!row.cells[0].textContent.toLowerCase().includes(q)||(problems.checked&&row.dataset.problem==='false');
+const rows=document.querySelector('#overview tbody'), details=Array.from(document.querySelectorAll('.table-detail'));
+const mode=document.getElementById('mode');
+let selected=null, printState=null;
+function visible(){return Array.from(rows.rows).filter(r=>!r.hidden);}
+function choose(id, scroll=false){
+ const d=document.getElementById(id); if(!d||d.hidden)return;
+ selected=id;for(const item of details)item.open=item===d;
+ for(const row of rows.rows){const link=row.querySelector('a');if(row.dataset.detail===id)link.setAttribute('aria-current','true');else link.removeAttribute('aria-current');}
+ if(scroll)d.scrollIntoView({block:'start'});
+}
+function filter(){const q=search.value.trim().toLowerCase();let n=0;
+ for(const row of rows.rows){const hide=!row.dataset.search.toLowerCase().includes(q)||(problems.checked&&row.dataset.problem==='false');
  row.hidden=hide;document.getElementById(row.dataset.detail).hidden=hide;if(!hide)n++;}
- document.getElementById('visible').textContent=n+' / '+rows.rows.length+' tables';}
+ document.getElementById('visible').textContent=n+' / '+rows.rows.length+' comparisons';
+ const candidates=visible();
+ if(candidates.length&&!candidates.some(r=>r.dataset.detail===selected))choose(candidates[0].dataset.detail);
+ if(!candidates.length){selected=null;for(const d of details)d.open=false;}
+ document.getElementById('empty-filter').hidden=!!candidates.length;
+}
 search.addEventListener('input',filter);problems.addEventListener('change',filter);
 for(const button of document.querySelectorAll('#overview th button')){button.addEventListener('click',()=>{
  const col=Number(button.dataset.col), numeric=button.dataset.numeric==='true', asc=button.parentElement.getAttribute('aria-sort')!=='ascending';
@@ -176,12 +331,32 @@ for(const button of document.querySelectorAll('#overview th button')){button.add
  if(numeric&&(x==='—'||y==='—'))return x===y?0:x==='—'?1:-1;
  const c=numeric?(BigInt(x)<BigInt(y)?-1:BigInt(x)>BigInt(y)?1:0):x.localeCompare(y);return asc?c:-c;});
  for(const row of sorted){rows.append(row);document.getElementById('table-details').append(document.getElementById(row.dataset.detail));}});}
-for(const link of document.querySelectorAll('#overview tbody a'))link.addEventListener('click',()=>{document.getElementById(link.getAttribute('href').slice(1)).open=true;});
-document.getElementById('expand').addEventListener('click',()=>{for(const d of details)if(!d.hidden)d.open=true;});
-document.getElementById('collapse').addEventListener('click',()=>{for(const d of details)d.open=false;});
-let printState=null;window.addEventListener('beforeprint',()=>{if(printState)return;printState=Array.from(document.querySelectorAll('details')).map(d=>[d,d.open]);for(const [d] of printState)d.open=true;});
+for(const link of document.querySelectorAll('#overview tbody a'))link.addEventListener('click',()=>choose(link.getAttribute('href').slice(1)));
+// Native details remain usable without scripting. Handle only the outer summary;
+// programmatic open/close (including printing) must not select other tables.
+for(const d of details)d.querySelector('summary').addEventListener('click',event=>{
+ event.preventDefault();if(d.open){d.open=false;}else choose(d.id);});
+function step(delta){const candidates=visible();if(!candidates.length)return;
+ const i=candidates.findIndex(r=>r.dataset.detail===selected);
+ choose(candidates[(i+delta+candidates.length)%candidates.length].dataset.detail,true);}
+document.getElementById('prev').addEventListener('click',()=>step(-1));
+document.getElementById('next').addEventListener('click',()=>step(1));
+for(const d of details){const key=d.querySelector('.key-filter'),kind=d.querySelector('.kind-filter');if(!key)continue;
+ function filterExamples(){const q=key.value.trim().toLowerCase();for(const el of d.querySelectorAll('.filter-example'))
+ el.hidden=!el.dataset.key.toLowerCase().includes(q)||(kind.value&&!el.dataset.kind.split(' ').includes(kind.value));}
+ key.addEventListener('input',filterExamples);kind.addEventListener('change',filterExamples);}
+function setMode(){document.body.classList.toggle('detailed',mode.value==='detailed');
+ for(const d of document.querySelectorAll('.raw-view'))d.open=mode.value==='detailed';}
+mode.addEventListener('change',setMode);setMode();
+window.addEventListener('beforeprint',()=>{if(printState)return;
+ printState=Array.from(document.querySelectorAll('details')).map(d=>[d,d.open]);
+ for(const [d] of printState)if(!d.classList.contains('raw-view')||mode.value==='detailed')d.open=true;});
 window.addEventListener('afterprint',()=>{if(printState){for(const [d,open] of printState)d.open=open;printState=null;}});
-document.getElementById('print').addEventListener('click',()=>window.print());filter();
+document.getElementById('print').addEventListener('click',()=>window.print());
+if(location.hash&&details.some(d=>'#'+d.id===location.hash)){problems.checked=false;selected=location.hash.slice(1);}
+filter();if(selected)choose(selected);
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(!details.some(d=>d.id===id))return;
+ const d=document.getElementById(id);if(d.hidden){search.value='';problems.checked=false;filter();}choose(id,true);});
 """
 
 
@@ -193,42 +368,58 @@ def render_html(report: RunReport) -> str:
                 ('Started', _text(report.started_at.isoformat())),
                 ('Finished', _metric(report.finished_at.isoformat() if report.finished_at else None)),
                 ('Elapsed (s)', _metric(elapsed))))
-    cards = ''.join(f'<div class="card"><strong>{_text(n)}</strong>{_text(label)}</div>' for label, n in (
-        ('Tables', summary['tables']), ('Data checked', f"{summary['data_checked']}/{summary['tables']}"),
+    cards = ' '.join(f'<span class="badge {label.lower()}">{label} {n}</span>' for label, n in (
         ('PASS', summary['ok']), ('FAIL', summary['differ']), ('ERROR', summary['error']), ('SKIP', summary['skipped'])))
     snapshots = '<div class="snapshot">' + ''.join(f'<section><h3>{label}</h3>' + _dl(
         (k.replace('_', ' '), _metric((snap or {}).get(k))) for k in ('database', 'snapshot', 'transaction_time'))
         + '</section>' for label, snap in (('SOURCE', report.source_snapshot), ('TARGET', report.target_snapshot))) + '</div>'
-    headers = tuple(f'<button type="button" data-col="{i}" data-numeric="{str(i>=4).lower()}">{label} ↕</button>'
-                    for i, label in enumerate(('Table', 'Status', 'Schema', 'Data', 'SOURCE', 'TARGET', 'Matched', 'Changed', 'Only SRC', 'Only TGT')))
+    labels = ('Table', 'Status', 'Reason', 'Changed', 'Only SRC', 'Only TGT')
+    headers = tuple(f'<button type="button" data-col="{i}" data-numeric="{str(i>=3).lower()}">{label} ↕</button>'
+                    for i, label in enumerate(labels))
     rows = []
-    for i, r in enumerate(report.results, 1):
-        problem = r.status != 'ok' or bool(r.warnings)
+    severity = {'error': 0, 'differ': 1, 'skipped': 2, 'ok': 3}
+    ordered = sorted(enumerate(report.results, 1), key=lambda pair: (
+        not _problem(pair[1]), severity[pair[1].status],
+        -sum(n or 0 for n in (pair[1].values_differ, pair[1].missing_in_target, pair[1].missing_in_source)),
+        pair[1].table))
+    first = ordered[0][0] if ordered else None
+    any_problem = any(_problem(r) for r in report.results)
+    for i, r in ordered:
+        problem = _problem(r)
         object_names = ''
         if r.source_object and r.target_object and (r.source_object != r.target_object or r.table != r.source_object):
             object_names = f'<div class="muted">SOURCE: {_text(r.source_object)}<br>TARGET: {_text(r.target_object)}</div>'
-        cells = (f'<a href="#table-{i}">{_text(r.table)}</a>' + object_names + (' <span title="Warnings">!</span>' if r.warnings else ''),
-                 _badge(_STATUS[r.status]), _text(r.schema_status), _text(r.data_status),
-                 *(_metric(n) for n in (r.source_count, r.target_count, r.matched, r.values_differ, r.missing_in_target, r.missing_in_source)))
-        rows.append(f'<tr data-detail="table-{i}" data-problem="{str(problem).lower()}">' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
+        cells = (f'<a class="overview-link" href="#table-{i}">{_text(r.table)}</a>' + object_names,
+                 _badge(_STATUS[r.status]), _text(_reason(r)),
+                 *(_metric(n) for n in (r.values_differ, r.missing_in_target, r.missing_in_source)))
+        searchable = ' '.join([r.table, r.source_object or '', r.target_object or '', _STATUS[r.status], _reason(r),
+                              *r.compared_columns, *r.key_columns, *r.skipped_columns, *r.warnings, r.error or "", *(d.column or d.kind for d in r.schema_diffs)])
+        rows.append(f'<tr data-detail="table-{i}" data-problem="{str(problem).lower()}" data-search="{_text(searchable)}">' +
+                    ''.join(f'<td data-label="{label}">{c}</td>' for label, c in zip(labels, cells)) + '</tr>')
+    endpoints = 'SOURCE: ' + _metric((report.source_snapshot or {}).get('database')) + ' → TARGET: ' + _metric((report.target_snapshot or {}).get('database'))
+    metadata = info + snapshots + '<p class="muted">Exact comparison results. PASS with skipped columns covers only the checked columns. '
+    metadata += ('SOURCE and TARGET share one read-only database snapshot. ' if report.shared_snapshot is True else
+                 'SOURCE and TARGET have separate database snapshots. ' if report.shared_snapshot is False else
+                 'Snapshot sharing was not recorded. ') + 'Logs are not included in the saved report.</p>'
     # Hash-authorized static resources only; no unsafe-inline, network or forms.
     style_hash, script_hash = (b64encode(sha256(x.encode("utf-8")).digest()).decode("ascii") for x in (_STYLE, _SCRIPT))
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'sha256-{style_hash}\'; script-src \'sha256-{script_hash}\'; base-uri \'none\'; form-action \'none\'">'
             '<title>DWH Compare — Comparison Report</title><style>' + _STYLE + '</style></head><body><main>'
-            '<header><h1>DWH Compare — Comparison Report</h1><p>Overall result: ' + _badge(report.status) + '</p>' + info +
-            '<div class="cards">' + cards + '</div>' + snapshots +
-            '<p class="muted">Exact comparison results. PASS with skipped columns covers only the checked columns. '
-            + ('SOURCE and TARGET share one read-only database snapshot. ' if report.shared_snapshot is True else
-               'SOURCE and TARGET have separate database snapshots. ' if report.shared_snapshot is False else
-               'Snapshot sharing was not recorded. ') + 'Logs are not included in the saved report.</p></header>'
-            '<section class="panel"><h2>Tables</h2><div class="toolbar">'
-            '<label>Find table <input id="search" type="search" placeholder="Schema or table name"></label>'
-            '<label><input type="checkbox" id="problems"> Problems only</label><span id="visible" aria-live="polite"></span>'
-            '<button type="button" id="expand">Expand tables</button><button type="button" id="collapse">Collapse tables</button>'
-            '<button type="button" id="print">Print / PDF (all tables)</button></div>' + _table(headers, rows, attrs='id="overview"') + '</section>'
-            '<h2>Table details</h2><section id="table-details">' + ''.join(_detail(r, i) for i, r in enumerate(report.results, 1)) + '</section>'
+            '<header><div class="headline"><h1>DWH Compare — Comparison Report</h1>' + _badge(report.status) + '</div>' +
+            '<p class="run-line">' + endpoints + ' · Period: ' + _text(period) + ' (' + _text(report.period_timezone) + ')</p>' +
+            '<div class="run-counts">' + cards + f'<span class="muted">Data checked {summary["data_checked"]}/{summary["tables"]}</span></div>' +
+            '<details class="run-meta"><summary>Run metadata</summary>' + metadata + '</details></header>' +
+            '<section class="panel"><h2>Comparison results</h2><div class="toolbar">'
+            '<label>Find table / column <input id="search" type="search" placeholder="Table, column or issue"></label>'
+            f'<label><input type="checkbox" id="problems"{" checked" if any_problem else ""}> Problems only</label><span id="visible" aria-live="polite"></span>'
+            '<label>View <select id="mode"><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>'
+            '<button type="button" id="print">Print / PDF (all tables)</button></div>' + _table(headers, rows, attrs='id="overview"') +
+            '<p id="empty-filter" class="empty-filter muted" hidden>No comparisons match the filter.</p></section>'
+            '<div class="detail-nav"><h2>Table details</h2><button type="button" id="prev">← Previous</button>'
+            '<button type="button" id="next">Next →</button><a href="#overview">↑ Results</a></div>'
+            '<section id="table-details">' + ''.join(_detail(r, i, opened=i==first) for i, r in ordered) + '</section>'
             '<footer>Contains comparison evidence and may include business data. Store and share with appropriate access controls.</footer>'
             '</main><script>' + _SCRIPT + '</script></body></html>')
 

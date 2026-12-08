@@ -97,6 +97,10 @@ def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, Column
             ORDER BY i.ordinal_position
             """, (entry.schema_name, entry.table))
         rows = cur.fetchall()
+        if not rows:
+            # information_schema.columns excludes materialized views. Preserve the
+            # existing metadata path for other relations, including its ACL rules.
+            rows = _materialized_column_rows(cur, entry)
         definitions = _type_definitions(cur, sorted({r["type_oid"] for r in rows}))
         result = {
             r["column_name"]: ColumnSpec(
@@ -104,7 +108,7 @@ def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, Column
                 type_definition=definitions[r["type_oid"]],
             ) for r in rows
         }
-        # information_schema can hide individual columns if the account lacks privileges.
+        # Metadata queries can hide individual columns if the account lacks privileges.
         cur.execute("""
             SELECT a.attname FROM pg_catalog.pg_attribute a
             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
@@ -116,6 +120,45 @@ def list_column_specs(conn: PgConnection, entry: TableEntry) -> dict[str, Column
             raise ValueError(f"Insufficient column visibility for {entry.full_name}: "
                              f"{sorted(physical - set(result))}")
         return result
+
+
+def _materialized_column_rows(cur, entry: TableEntry) -> list[dict[str, Any]]:
+    """Return the same ColumnSpec inputs for relkind=m as for a regular view.
+
+    Keep the declared type OID for recursive domain/enum/array resolution, and
+    use its immediate base type for the information-schema-style UDT fields.
+    Only SELECT-visible columns qualify; the caller checks complete visibility.
+    """
+    cur.execute("""
+        SELECT a.attname::text AS column_name, a.atttypid AS type_oid,
+               CASE WHEN b.typelem <> 0 AND b.typlen = -1 THEN 'ARRAY'
+                    WHEN bn.nspname = 'pg_catalog' THEN pg_catalog.format_type(b.oid, NULL)
+                    ELSE 'USER-DEFINED' END AS data_type,
+               bn.nspname::text AS udt_schema, b.typname::text AS udt_name,
+               pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
+               NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS nullable,
+               CASE WHEN t.typtype = 'd' THEN tn.nspname::text END AS domain_schema,
+               CASE WHEN t.typtype = 'd' THEN t.typname::text END AS domain_name,
+               CASE WHEN (cn.nspname, co.collname) <> ('pg_catalog', 'default')
+                    THEN cn.nspname::text END AS collation_schema,
+               CASE WHEN (cn.nspname, co.collname) <> ('pg_catalog', 'default')
+                    THEN co.collname::text END AS collation_name
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+        JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+        JOIN pg_catalog.pg_namespace bn ON bn.oid = b.typnamespace
+        LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
+        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
+        WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'm'
+          AND a.attnum > 0 AND NOT a.attisdropped
+          AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+          AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+        ORDER BY a.attnum
+        """, (entry.schema_name, entry.table))
+    return cur.fetchall()
 
 
 def _type_definitions(cur, oids: list[int]) -> dict[int, dict[str, Any]]:

@@ -148,3 +148,19 @@ DWH_COMPARE_REQUIRE_E2E=1 .venv/bin/python -m pytest -v tests/e2e/test_same_data
 
 The existing two-database fixture continues to reject aliased endpoints; the
 single-database tests use their own fixture and run automatically in `-m e2e`.
+
+## Materialized views
+
+Both matrices also cover MATERIALIZED VIEW. The same-database cases compare
+materialized views to each other and to regular views, including typmod, explicit
+collation, ENUM, nested DOMAIN and arrays, filters, duplicates, empty populated
+views, and an unpopulated `WITH NO DATA` target followed by a successful comparison.
+One case changes the base table after materialization to ensure the CLI compares
+stored rows without refreshing them. A unique index alone must not be inferred as
+a primary key. The two-database cases exercise equivalent and changed data with
+user-defined types. Evidence includes live materialized view definitions and the
+`populated` flag, not a fabricated zero row count for an unreadable view.
+
+```bash
+.venv/bin/python -m pytest -v -m e2e -k matview
+```

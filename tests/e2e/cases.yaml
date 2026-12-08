@@ -436,6 +436,22 @@ cases:
     result: {schema_status: pass, data_status: pass, matched: 1, skipped_columns: [v], compared_columns: []}
 
 # No databases are needed for these negative cases: validation must stop before connect.
+  - id: matview-cross-db-equivalent
+    entry: {table: mv_clean, keys: [nk]}
+    html: true
+    shared_snapshot: false
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, matched: 2, skipped_columns: []}
+  - id: matview-cross-db-custom-types
+    entry: {table: mv_custom_types, keys: [nk]}
+    html: true
+    shared_snapshot: false
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, data_status: fail, matched: 2, values_differ: 1, skipped_columns: []}
+    sample_counts: {values_differ: 1}
+
 invalid:
   - {id: unknown-entry-field, entry: {table: clean, ignore_column: [amount]}, error: 'Extra inputs are not permitted'}
   - {id: unknown-config-field, config: {fetch_sizes: 1}, error: 'Extra inputs are not permitted'}

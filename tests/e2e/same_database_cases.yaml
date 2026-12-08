@@ -92,3 +92,65 @@ cases:
     status: PASS
     tables: ['${E2E_SCHEMA}.orders']
     result: {matched: 4, values_differ: 0}
+  - id: same-db-matview-equivalent
+    entry: {table: mv_orders, target_table: 'MV Same', keys: [nk]}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, source_count: 4, target_count: 4, matched: 4, values_differ: 0}
+  - id: same-db-matview-changed-cross-schema
+    entry: {table: mv_orders, target_schema: '${E2E_TARGET_SCHEMA}', keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, matched: 3, values_differ: 1, missing_in_source: 0, missing_in_target: 0, column_diff_counts: {active: 0, amount: 1, d: 0}}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-view-to-matview-types
+    entry: {table: mv_typed_view, target_table: mv_typed, keys: [nk], date_column: d}
+    period: '2026-10-25'
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, matched: 1, skipped_columns: [], compared_columns: [amount, amounts, categories, category, d, nested, note, price, quantities, txt]}
+  - id: same-db-matview-to-view-stored-not-refreshed
+    entry: {table: mv_stored, target_table: mv_live, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, source_count: 1, target_count: 1, matched: 0, values_differ: 1}
+    sample_fields: {amount: ['10', '20']}
+  - id: same-db-matview-period-where
+    entry: {table: mv_orders, target_schema: '${E2E_TARGET_SCHEMA}', keys: [nk], date_column: d, where: active}
+    period: '2026-10-25'
+    exit: 1
+    status: FAIL
+    result: {source_count: 1, target_count: 1, matched: 0, values_differ: 1}
+    sample_fields: {amount: ['200', '201']}
+  - id: same-db-matview-schema-mismatch
+    entry: {table: mv_orders, target_table: mv_bad_schema, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {schema_status: fail, data_status: not_checked, source_count: null, target_count: null}
+    schema_diffs: [[column_definition, amount]]
+  - id: same-db-matview-unpopulated-and-continue
+    entries:
+      - {table: mv_orders, target_table: mv_unpopulated, keys: [nk], label: not_populated}
+      - {table: mv_orders, target_table: 'MV Same', keys: [nk], label: equivalent}
+    exit: 2
+    status: ERROR
+    tables: [not_populated, equivalent]
+    results:
+      - {status: error, data_status: not_checked}
+      - {status: ok, matched: 4}
+    error_contains: has not been populated
+  - id: same-db-matview-empty-populated
+    entry: {table: mv_empty, target_table: mv_empty_peer, keys: [nk]}
+    exit: 0
+    status: PASS
+    result: {schema_status: pass, data_status: pass, source_count: 0, target_count: 0, matched: 0}
+  - id: same-db-matview-duplicate-key
+    entry: {table: mv_orders, target_table: mv_duplicates, keys: [nk]}
+    exit: 1
+    status: FAIL
+    result: {schema_status: pass, data_status: invalid_key, source_duplicate_keys: 0, target_duplicate_keys: 1}
+  - id: same-db-matview-auto-no-pk
+    entry: {table: mv_orders, target_table: 'MV Same'}
+    exit: 0
+    status: PASS
+    result: {mode: multiset, key_columns: [], matched: 4, values_differ: 0}
