@@ -67,22 +67,19 @@ def _details(title: str, body: str, *, opened: bool = False) -> str:
     return f'<details{" open" if opened else ""}><summary>{_text(title)}</summary>{body}</details>'
 
 
-def _payload(sample: RowDiff, result: TableResult) -> dict[str, Any] | None:
-    """Only group complete, nonempty payloads of keyed missing examples.
-
-    Never infer a counterpart from a hash, a partial sample or an empty payload.
-    """
-    if (not result.key_columns or set(sample.key) != set(result.key_columns)
-            or set(result.key_columns) & set(result.compared_columns)):
+def _missing_values(sample: RowDiff, result: TableResult) -> dict[str, Any] | None:
+    """Complete canonical key + payload, never fabricate unsaved values."""
+    keys, columns = result.key_columns, result.compared_columns
+    if (sample.status not in ("missing_in_target", "missing_in_source") or sample.count <= 0
+            or set(sample.key) != set(keys) or len(set(keys + columns)) != len(keys + columns)):
         return None
-    if sample.status not in ("missing_in_target", "missing_in_source"):
+    side = "source" if sample.status == "missing_in_target" else "target"
+    values = {c.column: getattr(c, side) for c in sample.columns}
+    if (len(values) != len(sample.columns) or set(values) != set(columns)
+            or not (values or sample.key)
+            or any(v is not None and not isinstance(v, str) for v in (*sample.key.values(), *values.values()))):
         return None
-    values = {c.column: c.source if sample.status == "missing_in_target" else c.target
-              for c in sample.columns}
-    if (not values or len(values) != len(sample.columns) or set(values) != set(result.compared_columns)
-            or any(v is not None and not isinstance(v, str) for v in (*values.values(), *sample.key.values()))):
-        return None
-    return values
+    return {**sample.key, **values}
 
 
 def _signature(values: dict[str, Any]) -> str:
@@ -97,39 +94,30 @@ def _sample_attrs(samples: list[RowDiff]) -> str:
     return f'class="filter-example" data-key="{_text(keys)}" data-kind="{_text(kinds)}"'
 
 
+def _group_by_fields(result: TableResult, samples: list[RowDiff], fields: list[str]):
+    """Group equal projections, rejecting cross-side identical full rows."""
+    buckets = defaultdict(list)
+    if not fields:
+        return [], samples
+    for i, sample in enumerate(samples):
+        values = _missing_values(sample, result)
+        if values is not None:
+            buckets[tuple(values[c] for c in fields)].append((i, _signature(values)))
+    groups, grouped = [], set()
+    for bucket in buckets.values():
+        src = {sig for i, sig in bucket if samples[i].status == "missing_in_target"}
+        tgt = {sig for i, sig in bucket if samples[i].status == "missing_in_source"}
+        if src and tgt and not src & tgt:
+            groups.append([samples[i] for i, _ in bucket])
+            grouped.update(i for i, _ in bucket)
+    return groups, [s for i, s in enumerate(samples) if i not in grouped]
+
+
 def _group_missing(result: TableResult, samples: list[RowDiff] | None = None) -> tuple[list[list[RowDiff]], list[RowDiff]]:
     samples = result.samples if samples is None else samples
-    candidates: dict[str, list[tuple[int, RowDiff]]] = defaultdict(list)
-    for i, sample in enumerate(samples):
-        values = _payload(sample, result)
-        if values is not None:
-            candidates[_signature(values)].append((i, sample))
-    groups = []
-    grouped = set()
-    for bucket in candidates.values():
-        if {sample.status for _, sample in bucket} == {"missing_in_target", "missing_in_source"}:
-            groups.append([sample for _, sample in bucket])
-            grouped.update(i for i, _ in bucket)
-    return groups, [sample for i, sample in enumerate(samples) if i not in grouped]
-
-
-def _common_group(samples: list[RowDiff], result: TableResult) -> str:
-    source = sum(s.count for s in samples if s.status == "missing_in_target")
-    target = sum(s.count for s in samples if s.status == "missing_in_source")
-    payload = _payload(samples[0], result)
-    assert payload is not None
-    common = [k for k in result.key_columns if len({_signature({k: s.key[k]}) for s in samples}) == 1]
-    varying = [k for k in result.key_columns if k not in common]
-    common_text = ('<p class="muted">Common key fields: ' + _key({k: samples[0].key[k] for k in common}) + '</p>') if common else ''
-    rows = [_row(_KINDS[s.status], _metric(s.count), *(_value(s.key[k]) for k in varying))
-            for s in sorted(samples, key=lambda s: s.status != "missing_in_target")]
-    return (f'<article {_sample_attrs(samples)}><div class="group-title">'
-            f'<strong>Same payload · {len(payload)} fields</strong> '
-            f'<span class="muted">{source} Only SOURCE / {target} Only TARGET occurrences</span></div>' + common_text +
-            _table(("Side", "Count", *(_text(k) for k in varying)), rows, attrs='class="key-diff"') +
-            _details(f"Show common payload ({len(payload)} columns)", _table(("Column", "Value"),
-                     [_row(_text(k), _value(v)) for k, v in sorted(payload.items())])) +
-            '<p class="muted group-note">Equal non-key values in saved examples; no row pairing inferred.</p></article>')
+    if not result.key_columns:
+        return [], samples
+    return _group_by_fields(result, samples, result.compared_columns)
 
 
 # Bound projection work even when sample_limit is unlimited. The exact report
@@ -138,57 +126,128 @@ _MAX_PROJECTION_CELLS = 2_000_000
 
 
 def _similar_missing(result: TableResult, samples: list[RowDiff]) -> tuple[
-        list[tuple[str, list[RowDiff]]], list[RowDiff], str]:
-    """Group unkeyed residual examples equal in all but one compared field.
+        list[tuple[tuple[str, ...], list[RowDiff]]], list[RowDiff], str]:
+    """Diagnostic exact projections over all checked fields, including keys.
 
-    A group is diagnostic only. Overlapping projections are left ungrouped
-    rather than assigning a row to an arbitrary candidate. No hashes, fuzzy
-    equality, or inferred row identity; retain every original multiplicity.
+    First omit one field; then, only on unclaimed/unambiguous rows, omit one
+    key and one payload field while retaining at least one key component.
+    Never choose individual pairs, or resolve competing projections by order.
     """
-    columns = result.compared_columns
-    if result.mode != "multiset" or result.key_columns or len(columns) < 2:
-        return [], samples, ""
-    if len(set(columns)) != len(columns):
-        return [], samples, ""
-    records = []
-    for i, sample in enumerate(samples):
-        if sample.key or sample.count <= 0 or sample.status not in ("missing_in_target", "missing_in_source"):
-            continue
-        side = "source" if sample.status == "missing_in_target" else "target"
-        values = {c.column: getattr(c, side) for c in sample.columns}
-        if (len(values) != len(sample.columns) or set(values) != set(columns)
-                or any(v is not None and not isinstance(v, str) for v in values.values())):
-            continue
-        records.append((i, tuple(values[c] for c in columns)))
+    keys = result.key_columns
+    columns = keys + result.compared_columns
     width = len(columns)
-    if len(records) * width * width > _MAX_PROJECTION_CELLS:
-        return [], samples, "Similar-record diagnostics skipped: saved examples exceed the work limit."
-    candidates = []
-    participation = Counter()
-    for pos, column in enumerate(columns):
-        buckets = defaultdict(list)
-        for i, values in records:
-            buckets[values[:pos] + values[pos + 1:]].append((i, values[pos]))
-        for bucket in buckets.values():
-            source = {v for i, v in bucket if samples[i].status == "missing_in_target"}
-            target = {v for i, v in bucket if samples[i].status == "missing_in_source"}
-            # Residuals with exactly equal full payload on opposite sides are
-            # not evidence of a varying field. Do not reinterpret them.
-            if not source or not target or source & target:
-                continue
-            indices = [i for i, _ in bucket]
-            candidates.append((column, indices))
-            participation.update(indices)
-    groups = []
-    grouped = set()
-    for column, indices in candidates:
-        if any(participation[i] != 1 for i in indices):
-            continue
-        groups.append((column, [samples[i] for i in indices]))
-        grouped.update(indices)
-    note = ("Overlapping similar-record candidates left ungrouped; no arbitrary pairing."
-            if any(n > 1 for n in participation.values()) else "")
-    return groups, [s for i, s in enumerate(samples) if i not in grouped], note
+    if width < 2 or len(set(columns)) != width:
+        return [], samples, ""
+    records = {}
+    for i, sample in enumerate(samples):
+        values = _missing_values(sample, result)
+        if values is not None:
+            records[i] = tuple(values[c] for c in columns)
+    groups, grouped, blocked = [], set(), set()
+    notes = []
+    budget = _MAX_PROJECTION_CELLS
+
+    def stage(omissions):
+        nonlocal budget
+        active = {i: v for i, v in records.items() if i not in grouped and i not in blocked}
+        work = len(active) * width * len(omissions)
+        if work > budget:
+            notes.append("Similar-record diagnostics skipped: saved examples exceed the work limit.")
+            return False
+        budget -= work
+        candidates = []
+        participation = Counter()
+        for omitted in omissions:
+            buckets = defaultdict(list)
+            for i, values in active.items():
+                buckets[tuple(v for p, v in enumerate(values) if p not in omitted)].append(i)
+            for indices in buckets.values():
+                src = [i for i in indices if samples[i].status == "missing_in_target"]
+                tgt = [i for i in indices if samples[i].status == "missing_in_source"]
+                if not src or not tgt:
+                    continue
+                # Each omitted column must separate the two sides. This also
+                # rejects identical full rows and mixed groups with weaker evidence.
+                if any({active[i][p] for i in src} & {active[i][p] for i in tgt} for p in omitted):
+                    continue
+                candidates.append((omitted, indices))
+                participation.update(indices)
+        for omitted, indices in candidates:
+            if any(participation[i] != 1 for i in indices):
+                blocked.update(indices)
+            else:
+                groups.append((tuple(columns[p] for p in omitted), [samples[i] for i in indices]))
+                grouped.update(indices)
+        if blocked:
+            notes.append("Overlapping similar-record candidates left ungrouped; no arbitrary pairing.")
+        return True
+
+    one_field_complete = stage([(p,) for p in range(width)])
+    # A shared key component is required for the weaker two-field diagnostic.
+    # Pure unkeyed two-field differences are deliberately not inferred.
+    if one_field_complete and len(keys) >= 2 and result.compared_columns:
+        n = len(keys) * len(result.compared_columns)
+        active_count = len(records.keys() - grouped - blocked)
+        if active_count and active_count * width * n > budget:
+            notes.append("Two-field diagnostics skipped: saved examples exceed the work limit.")
+        elif active_count:
+            stage([(k, p) for k in range(len(keys)) for p in range(len(keys), width)])
+    return groups, [s for i, s in enumerate(samples) if i not in grouped], " ".join(dict.fromkeys(notes))
+
+
+def _field_header(name: str, result: TableResult, varying: set[str]) -> str:
+    return (_text(name) + (' <span class="key-label">KEY</span>' if name in result.key_columns else '')
+            + (' <span class="varying-label">≠</span>' if name in varying else ''))
+
+
+def _horizontal(result: TableResult, columns: list[str], varying: set[str], count_headers,
+                rows, *, css: str) -> str:
+    """One horizontal renderer for confirmed changes, diagnostic groups and counts.
+
+    rows: (side, already escaped count cells, canonical values, absent row).
+    """
+    rendered = []
+    for side, counts, values, absent in rows:
+        cells = f'<td>{side}</td>' + counts
+        for name in columns:
+            attrs = f' class="varying-cell {side.lower()}-value"' if name in varying else ''
+            value = (_value(values[name], absent=absent) if name in values else
+                     '<span class="muted">Not saved</span>')
+            cells += f'<td{attrs}>{value}</td>'
+        rendered.append('<tr>' + cells + '</tr>')
+    return _table(("Side", *count_headers, *(_field_header(c, result, varying) for c in columns)),
+                  rendered, attrs=f'class="missing {css}"')
+
+
+def _diagnostic_group(samples: list[RowDiff], result: TableResult, *, title: str, explanation: str) -> str:
+    source = sum(s.count for s in samples if s.status == "missing_in_target")
+    target = sum(s.count for s in samples if s.status == "missing_in_source")
+    columns = result.key_columns + result.compared_columns
+    rows = []
+    show_totals = any(_occurrences(s) is not None for s in samples)
+    all_values = []
+    for sample in sorted(samples, key=lambda s: s.status != "missing_in_target"):
+        values = _missing_values(sample, result)
+        assert values is not None
+        all_values.append(values)
+        side = "SOURCE" if sample.status == "missing_in_target" else "TARGET"
+        counts = f'<td>{_metric(sample.count)}</td>'
+        if show_totals:
+            ns, nt = _occurrences(sample) or (None, None)
+            counts += f'<td>{_metric(ns)}</td><td>{_metric(nt)}</td>'
+        rows.append((side, counts, values, False))
+    varying = {c for c in columns if len({v[c] for v in all_values}) > 1}
+    count_headers = ("Residual count", "SOURCE total", "TARGET total") if show_totals else ("Count",)
+    field_label = "Varying column" if len(varying) == 1 else "Varying columns"
+    fields = ', '.join(f'<code>{_text(c)}</code>' for c in columns if c in varying)
+    return (f'<article {_sample_attrs(samples)}><div class="group-title">'
+            f'<strong>{_text(title)}</strong> '
+            f'<span class="muted">{source} Only SOURCE / {target} Only TARGET occurrences</span></div>'
+            f'<p class="muted">{field_label}: {fields}</p>'
+            + _horizontal(result, columns, varying, count_headers, rows, css="similar-rows")
+            + f'<p class="muted group-note">{_text(explanation)} '
+              'Diagnostic grouping in saved examples only; no row pairing or identity inferred. '
+              'Counts and comparison status are unchanged.</p></article>')
 
 
 def _occurrences(sample: RowDiff) -> tuple[int, int] | None:
@@ -208,15 +267,7 @@ def _multiplicity_payload(sample: RowDiff, result: TableResult) -> dict[str, Any
     counts = _occurrences(sample)
     if counts is None or max(counts) < 2:
         return None
-    if set(sample.key) != set(result.key_columns) or set(result.key_columns) & set(result.compared_columns):
-        return None
-    side = "source" if sample.status == "missing_in_target" else "target"
-    values = {c.column: getattr(c, side) for c in sample.columns}
-    if (len(values) != len(sample.columns) or set(values) != set(result.compared_columns)
-            or not (values or sample.key)
-            or any(v is not None and not isinstance(v, str) for v in (*sample.key.values(), *values.values()))):
-        return None
-    return {**sample.key, **values}
+    return _missing_values(sample, result)
 
 
 def _split_multiplicity(result: TableResult, samples: list[RowDiff], *, shared_only: bool):
@@ -234,47 +285,39 @@ def _split_multiplicity(result: TableResult, samples: list[RowDiff], *, shared_o
 def _multiplicity_group(sample: RowDiff, values: dict[str, Any], counts: tuple[int, int], result: TableResult) -> str:
     ns, nt = counts
     columns = [*result.key_columns, *result.compared_columns]
-    rows = []
-    for side, total in (("SOURCE", ns), ("TARGET", nt)):
-        cells = f'<td>{side}</td><td class="count-cell {side.lower()}-value">{total}</td>'
-        cells += ''.join(f'<td>{_value(values[c], absent=total == 0)}</td>' for c in columns)
-        rows.append('<tr>' + cells + '</tr>')
-    headers = ("Side", 'Total count <span class="varying-label">≠</span>', *(_text(c) for c in columns))
+    rows = [(side, f'<td class="count-cell {side.lower()}-value">{total}</td>', values, total == 0)
+            for side, total in (("SOURCE", ns), ("TARGET", nt))]
     return (f'<article {_sample_attrs([sample])}><div class="group-title">'
             '<strong>Multiplicity mismatch</strong> '
             f'<span class="muted">{sample.count} {_KINDS[sample.status]} occurrences · {min(ns, nt)} matched</span></div>'
-            + _table(headers, rows, attrs='class="missing multiplicity-rows"')
+            + _horizontal(result, columns, set(), ('Total count <span class="varying-label">≠</span>',),
+                          rows, css="multiplicity-rows")
             + '<p class="muted group-note">Total counts for the same comparison fingerprint within the selected scope; '
               'values shown from the saved excess-side example. Ignored fields are not compared.</p></article>')
 
 
-def _similar_group(column: str, samples: list[RowDiff], result: TableResult) -> str:
-    source = sum(s.count for s in samples if s.status == "missing_in_target")
-    target = sum(s.count for s in samples if s.status == "missing_in_source")
-    rows = []
-    show_totals = any(_occurrences(s) is not None for s in samples)
-    for sample in sorted(samples, key=lambda s: s.status != "missing_in_target"):
-        is_source = sample.status == "missing_in_target"
-        values = {c.column: c.source if is_source else c.target for c in sample.columns}
-        side = "SOURCE" if is_source else "TARGET"
-        cells = f'<td>{side}</td><td>{_metric(sample.count)}</td>'
-        if show_totals:
-            ns, nt = _occurrences(sample) or (None, None)
-            cells += f'<td>{_metric(ns)}</td><td>{_metric(nt)}</td>'
-        for name in result.compared_columns:
-            attrs = (f' class="varying-cell {side.lower()}-value"' if name == column else '')
-            cells += f'<td{attrs}>{_value(values[name])}</td>'
-        rows.append('<tr>' + cells + '</tr>')
-    count_headers = ("Residual count", "SOURCE total", "TARGET total") if show_totals else ("Count",)
-    headers = ("Side", *count_headers, *(_text(c) + (' <span class="varying-label">≠</span>' if c == column else '')
-                                    for c in result.compared_columns))
-    return (f'<article {_sample_attrs(samples)}><div class="group-title">'
-            f'<strong>Similar records · 1 differing field · {len(result.compared_columns) - 1} identical fields</strong> '
-            f'<span class="muted">{source} Only SOURCE / {target} Only TARGET occurrences</span></div>'
-            f'<p class="muted">Varying column: <code>{_text(column)}</code></p>'
-            + _table(headers, rows, attrs='class="missing similar-rows"')
-            + '<p class="muted group-note">Diagnostic similarity in saved examples only; '
-              'no row pairing or identity inferred. Counts and comparison status are unchanged.</p></article>')
+def _similar_group(varying: tuple[str, ...], samples: list[RowDiff], result: TableResult) -> str:
+    n = len(varying)
+    common = len(result.key_columns) + len(result.compared_columns) - n
+    title = f"Similar records · {n} differing {'field' if n == 1 else 'fields'} · {common} identical fields"
+    return _diagnostic_group(samples, result, title=title,
+                             explanation="Equal checked values outside the varying fields.")
+
+
+def _changed_group(sample: RowDiff, result: TableResult) -> str:
+    # Changed samples store only differing fields, not the unchanged payload.
+    # Do not reconstruct it, even if other examples have the same key.
+    columns = list(dict.fromkeys([*result.key_columns, *sample.key, *(c.column for c in sample.columns)]))
+    varying = {c.column for c in sample.columns if c.source != c.target}
+    rows = [(side.upper(), f'<td>{_metric(sample.count)}</td>',
+             {**sample.key, **{c.column: getattr(c, side) for c in sample.columns}}, False)
+            for side in ("source", "target")]
+    return (f'<article {_sample_attrs([sample])}><div class="group-title"><strong>Changed fields</strong> '
+            f'<span class="muted">{sample.count} changed occurrences</span></div>'
+            + (_horizontal(result, columns, varying, ("Count",), rows, css="similar-rows confirmed-rows")
+               if columns else '<p>No field details saved.</p>')
+            + '<p class="muted group-note">Confirmed comparison-engine change; only keys and saved field details '
+              'are shown. Unchanged payload was not saved.</p></article>')
 
 
 def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> str:
@@ -290,39 +333,39 @@ def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> 
         rows.append(f'<tr {_sample_attrs([sample])}>' + ''.join(f'<td>{v}</td>' for v in (
             _metric(sample.count), *(cell(sample.key, k) for k in keys), *(cell(vals, k) for k in columns))) + '</tr>')
     return (f'<h4>{_KINDS[status]} · {sum(s.count for s in samples)} saved occurrences</h4>' +
-            _table(("Count", *(_text(k) for k in keys), *(_text(k) for k in columns)), rows, attrs='class="missing"'))
+            _table(("Count", *(_field_header(k, result, set()) for k in keys + columns)), rows, attrs='class="missing"'))
 
 
 def _compact_samples(result: TableResult) -> str:
     # A shared fingerprint with unequal counts is stronger evidence than similarity.
     multiplicity, rest = _split_multiplicity(result, result.samples, shared_only=True)
+    # For repeated business keys, preserve the whole key group rather than
+    # invent individual matches or allow weaker cross-key similarities first.
+    same_key, rest = (_group_by_fields(result, rest, result.key_columns)
+                      if result.mode == "grouped_key" else ([], rest))
     groups, rest = _group_missing(result, rest)
     similar, rest, similarity_note = _similar_missing(result, rest)
-    # Keep existing similarity diagnostics for wholly absent payloads, otherwise
-    # show repeated occurrences against zero explicitly.
     absent, rest = _split_multiplicity(result, rest, shared_only=False)
     multiplicity.extend(absent)
     changed = [s for s in rest if s.status == "values_differ"]
     body = []
     if changed:
-        # One table of changed fields instead of one card per row.
-        rows = []
-        for sample in changed:
-            for i, col in enumerate(sample.columns or [None]):
-                cells = (_key(sample.key) if i == 0 else '', _metric(sample.count) if i == 0 else '',
-                         _text(col.column) if col else 'No field details saved',
-                         _value(col.source) if col else '—', _value(col.target) if col else '—')
-                rows.append(f'<tr {_sample_attrs([sample])}>' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
-        body.append('<h4>Changed fields</h4>' + _table(("Key", "Count", "Column", "SOURCE", "TARGET"), rows, attrs='class="changed-fields"'))
+        body.append('<h4>Changed fields</h4>' + ''.join(_changed_group(s, result) for s in changed))
     if multiplicity:
         body.append('<h4>Multiplicity differences</h4>' +
                     ''.join(_multiplicity_group(sample, values, counts, result)
                             for sample, values, counts in multiplicity))
+    if same_key:
+        body.append('<h4>Missing records with the same grouped key</h4>' + ''.join(
+            _diagnostic_group(g, result, title="Same grouped key", explanation="Equal business key; payloads vary.")
+            for g in same_key))
     if groups:
-        body.append('<h4>Missing records with identical non-key values</h4>' + ''.join(_common_group(g, result) for g in groups))
+        body.append('<h4>Missing records with identical non-key values</h4>' + ''.join(
+            _diagnostic_group(g, result, title=f"Same payload · {len(result.compared_columns)} fields",
+                              explanation="Equal complete non-key values; keys vary.") for g in groups))
     if similar:
         body.append('<h4>Similar missing records (diagnostic)</h4>' +
-                    ''.join(_similar_group(column, samples, result) for column, samples in similar))
+                    ''.join(_similar_group(columns, samples, result) for columns, samples in similar))
     if similarity_note:
         body.append(f'<p class="muted">{_text(similarity_note)}</p>')
     for status in ("missing_in_target", "missing_in_source"):
@@ -461,8 +504,8 @@ dl{display:grid;grid-template-columns:minmax(130px,210px) minmax(0,1fr);gap:5px 
 [hidden]{display:none!important}footer{font-size:13px;color:var(--muted)}
 @media(max-width:640px){main{padding:12px}header,.panel,.table-detail{padding:12px}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}}
 @media print{body{background:white;font-size:10pt}main{max-width:none;padding:0}header,.panel,.table-detail{padding:8px;border-color:#bbb}.toolbar,footer a{display:none!important}.scroll{overflow:visible}thead{display:table-header-group}tr,h2,h3,h4,summary{break-inside:avoid}summary{break-after:avoid}table{table-layout:fixed}th,td{padding:4px;min-width:0}th{font-size:9pt}.value{font-size:9pt}.table-detail[hidden]{display:block!important}tr[hidden]{display:table-row!important}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
-header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.similar-rows .varying-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.similar-rows .source-value,.multiplicity-rows .source-value{background:#fce2e2;color:#982a2a}.similar-rows .target-value,.multiplicity-rows .target-value{background:#d8f3e3;color:#12613b}.multiplicity-rows .count-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.varying-label{color:#78520a;font-weight:750}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
-@media(max-width:700px){#overview thead{display:none}#overview tbody,#overview tr,#overview td{display:block}#overview tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;border-bottom:1px solid var(--line);padding:8px 0}#overview td{border:0;padding:4px;min-width:0!important;text-align:left!important}#overview td:nth-child(-n+3){grid-column:1/-1}#overview td:nth-child(n+4)::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}.toolbar input[type=search]{min-width:0;width:100%}.detail-nav h2{flex-basis:100%}.changed-fields{min-width:480px}.headline h1{font-size:21px}}
+header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.similar-rows .varying-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.similar-rows .source-value,.multiplicity-rows .source-value{background:#fce2e2;color:#982a2a}.similar-rows .target-value,.multiplicity-rows .target-value{background:#d8f3e3;color:#12613b}.multiplicity-rows .count-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.key-label{font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:3px;padding:1px 3px;white-space:nowrap}.varying-label{color:#78520a;font-weight:750}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
+@media(max-width:700px){#overview thead{display:none}#overview tbody,#overview tr,#overview td{display:block}#overview tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;border-bottom:1px solid var(--line);padding:8px 0}#overview td{border:0;padding:4px;min-width:0!important;text-align:left!important}#overview td:nth-child(-n+3){grid-column:1/-1}#overview td:nth-child(n+4)::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}.toolbar input[type=search]{min-width:0;width:100%}.detail-nav h2{flex-basis:100%}.headline h1{font-size:21px}}
 @media print{.detail-nav button,.run-meta>summary,.raw-view>summary{display:none!important}.filter-example[hidden]{display:table-row!important}article.filter-example[hidden]{display:block!important}.missing{width:100%;min-width:0}.missing td{min-width:0;max-width:none}.raw-view:not([open]){display:none!important}body:not(.detailed) .raw-view{display:none!important}.table-detail:not([open]){padding:8px}.table-detail{break-inside:auto}.table-detail .scroll{overflow:visible}#overview thead{display:table-header-group}#overview tbody{display:table-row-group}#overview tr{display:table-row}#overview td{display:table-cell}#overview td::before{content:none!important}}
 
 """

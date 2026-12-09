@@ -43,7 +43,7 @@ def sample_report():
     return RunReport(started_at=now, finished_at=now, period=Period.parse("2026-12-07"),
         source_snapshot={"database": "dwh_prod", "snapshot": "1:1:", "transaction_time": now.isoformat()},
         target_snapshot={"database": "dwh_test", "snapshot": "2:2:", "transaction_time": now.isoformat()},
-        results=[changed, clean, schema, duplicates, skipped, key_change_example(), multiset_example(), multiplicity_example()])
+        results=[changed, clean, schema, duplicates, skipped, key_change_example(), multiset_example(), multiplicity_example(), mixed_change_example()])
 
 
 def key_change_example():
@@ -212,11 +212,13 @@ def test_compact_groups_identical_complete_payload_without_pairing():
     assert html.count("Same payload · 4 fields") == 2
     assert "1 Only SOURCE / 1 Only TARGET occurrences" in html
     assert "2 Only SOURCE / 2 Only TARGET occurrences" in html
-    assert "Common key fields: contract" in html
-    assert "no row pairing inferred" in html
-    assert "Show common payload (4 columns)" in html
+    assert 'contract <span class="key-label">KEY</span>' in html
+    assert 'date <span class="key-label">KEY</span> <span class="varying-label">≠</span>' in html
+    assert "no row pairing or identity inferred" in html
+    assert "Equal complete non-key values; keys vary." in html
     assert '<tr><td>Only SOURCE</td><td>3</td><td>3</td></tr>' in html
     assert '<tr><td>Only TARGET</td><td>3</td><td>3</td></tr>' in html
+    assert html.count('<table class="missing similar-rows">') == 2
     assert html.count('<article class="filter-example"') == 8  # 2 groups + 6 original examples
     assert 'Detailed · original examples' in html
 
@@ -319,7 +321,7 @@ def test_multiset_similarity_group_preserves_all_occurrences_and_null():
     r = multiset_example(source=[("GAS", "1000", None, "", 4), ("GAS", "1000", "460", "", 2)],
                          target=[("GAS", "1000", "NULL", "", 3), ("GAS", "1000", "465", "", 1)])
     groups, rest, note = _similar_missing(r, r.samples)
-    assert groups == [("price", r.samples)] and not rest and not note
+    assert groups == [(("price",), r.samples)] and not rest and not note
     report = sample_report()
     report.results = [r]
     html = render_html(report)
@@ -372,3 +374,15 @@ def multiplicity_example():
                                {pair: ["C001", "GAS", "1000", "450"]}, {})
                       for item in plan.samples]
     return result
+
+
+def mixed_change_example():
+    """Published compound-key example with one key and one payload difference."""
+    r = key_change_example()
+    r.table = "mart.contracts_mixed_change"
+    r.samples = r.samples[:2]
+    r.source_count = r.target_count = 1
+    r.matched = 0
+    r.missing_in_target = r.missing_in_source = 1
+    r.samples[1].columns[1].target = "455"
+    return r
