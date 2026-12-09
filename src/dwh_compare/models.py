@@ -297,6 +297,10 @@ class RowDiff(BaseModel):
     source_hash: str | None = None
     target_hash: str | None = None
     columns: list[ColumnDiff] = Field(default_factory=list)
+    # Total occurrences of this exact (key, payload fingerprint) before cancellation.
+    # Unknown in legacy reports and not applicable to values_differ pairs.
+    source_occurrences: int | None = Field(default=None, ge=0)
+    target_occurrences: int | None = Field(default=None, ge=0)
 
 
 class SchemaDiff(BaseModel):

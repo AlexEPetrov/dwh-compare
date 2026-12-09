@@ -125,6 +125,8 @@ class SampleRequest:
     source_hash: str | None = None
     target_hash: str | None = None
     count: int = 1
+    source_occurrences: int | None = None
+    target_occurrences: int | None = None
 
     @property
     def source_pair(self) -> Pair | None:
@@ -192,10 +194,12 @@ def compare_indexes(source: Index, target: Index, result: TableResult,
             continue
         for digest, count in sorted(only_src.items()):
             result.missing_in_target += count
-            sample(SampleRequest("missing_in_target", key, source_hash=digest, count=count))
+            sample(SampleRequest("missing_in_target", key, source_hash=digest, count=count,
+                                 source_occurrences=src[digest], target_occurrences=tgt[digest]))
         for digest, count in sorted(only_tgt.items()):
             result.missing_in_source += count
-            sample(SampleRequest("missing_in_source", key, target_hash=digest, count=count))
+            sample(SampleRequest("missing_in_source", key, target_hash=digest, count=count,
+                                 source_occurrences=src[digest], target_occurrences=tgt[digest]))
 
     if (result.source_count != result.matched + result.values_differ + result.missing_in_target or
             result.target_count != result.matched + result.values_differ + result.missing_in_source):
@@ -221,4 +225,5 @@ def row_diff(item: SampleRequest, key_columns: Sequence[str], columns: Sequence[
     if src is not None and tgt is not None and not differences:
         raise RuntimeError("Different fingerprints returned identical canonical payloads")
     return RowDiff(status=item.status, key=key_dict(item.key, key_columns), count=item.count,
-                   source_hash=item.source_hash, target_hash=item.target_hash, columns=differences)
+                   source_hash=item.source_hash, target_hash=item.target_hash, columns=differences,
+                   source_occurrences=item.source_occurrences, target_occurrences=item.target_occurrences)

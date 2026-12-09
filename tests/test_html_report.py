@@ -43,7 +43,7 @@ def sample_report():
     return RunReport(started_at=now, finished_at=now, period=Period.parse("2026-12-07"),
         source_snapshot={"database": "dwh_prod", "snapshot": "1:1:", "transaction_time": now.isoformat()},
         target_snapshot={"database": "dwh_test", "snapshot": "2:2:", "transaction_time": now.isoformat()},
-        results=[changed, clean, schema, duplicates, skipped, key_change_example(), multiset_example()])
+        results=[changed, clean, schema, duplicates, skipped, key_change_example(), multiset_example(), multiplicity_example()])
 
 
 def key_change_example():
@@ -358,3 +358,17 @@ def test_multiset_similarity_escapes_values_and_keeps_unrelated_examples():
     assert 'Only TARGET · 1 saved occurrences' in html
     assert 'img' not in Scan(html).tags
     assert '&lt;img src=x&gt;' in html
+
+
+def multiplicity_example():
+    """Published example: three loads versus one, technical UUIDs excluded."""
+    from dwh_compare.diff import build_index, compare_indexes, row_diff
+    result = TableResult(table="mart.delivery_loads", status="error", mode="multiset",
+        schema_status="pass", compared_columns=["contract", "product", "volume", "price"],
+        ignored_columns=["rid", "rid_src"])
+    pair = ('[]', 'same-payload')
+    plan = compare_indexes(build_index([pair] * 3), build_index([pair]), result, 20)
+    result.samples = [row_diff(item, [], result.compared_columns,
+                               {pair: ["C001", "GAS", "1000", "450"]}, {})
+                      for item in plan.samples]
+    return result

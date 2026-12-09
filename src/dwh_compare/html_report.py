@@ -97,9 +97,10 @@ def _sample_attrs(samples: list[RowDiff]) -> str:
     return f'class="filter-example" data-key="{_text(keys)}" data-kind="{_text(kinds)}"'
 
 
-def _group_missing(result: TableResult) -> tuple[list[list[RowDiff]], list[RowDiff]]:
+def _group_missing(result: TableResult, samples: list[RowDiff] | None = None) -> tuple[list[list[RowDiff]], list[RowDiff]]:
+    samples = result.samples if samples is None else samples
     candidates: dict[str, list[tuple[int, RowDiff]]] = defaultdict(list)
-    for i, sample in enumerate(result.samples):
+    for i, sample in enumerate(samples):
         values = _payload(sample, result)
         if values is not None:
             candidates[_signature(values)].append((i, sample))
@@ -109,7 +110,7 @@ def _group_missing(result: TableResult) -> tuple[list[list[RowDiff]], list[RowDi
         if {sample.status for _, sample in bucket} == {"missing_in_target", "missing_in_source"}:
             groups.append([sample for _, sample in bucket])
             grouped.update(i for i, _ in bucket)
-    return groups, [sample for i, sample in enumerate(result.samples) if i not in grouped]
+    return groups, [sample for i, sample in enumerate(samples) if i not in grouped]
 
 
 def _common_group(samples: list[RowDiff], result: TableResult) -> str:
@@ -190,20 +191,82 @@ def _similar_missing(result: TableResult, samples: list[RowDiff]) -> tuple[
     return groups, [s for i, s in enumerate(samples) if i not in grouped], note
 
 
+def _occurrences(sample: RowDiff) -> tuple[int, int] | None:
+    """Full fingerprint counts, only if consistent with the stored residual."""
+    ns, nt = sample.source_occurrences, sample.target_occurrences
+    if ns is None or nt is None or min(ns, nt) < 0 or sample.count <= 0:
+        return None
+    if ((sample.status == "missing_in_target" and ns - nt == sample.count) or
+            (sample.status == "missing_in_source" and nt - ns == sample.count)):
+        return ns, nt
+    return None
+
+
+def _multiplicity_payload(sample: RowDiff, result: TableResult) -> dict[str, Any] | None:
+    if result.mode not in ("multiset", "grouped_key"):
+        return None
+    counts = _occurrences(sample)
+    if counts is None or max(counts) < 2:
+        return None
+    if set(sample.key) != set(result.key_columns) or set(result.key_columns) & set(result.compared_columns):
+        return None
+    side = "source" if sample.status == "missing_in_target" else "target"
+    values = {c.column: getattr(c, side) for c in sample.columns}
+    if (len(values) != len(sample.columns) or set(values) != set(result.compared_columns)
+            or not (values or sample.key)
+            or any(v is not None and not isinstance(v, str) for v in (*sample.key.values(), *values.values()))):
+        return None
+    return {**sample.key, **values}
+
+
+def _split_multiplicity(result: TableResult, samples: list[RowDiff], *, shared_only: bool):
+    groups, rest = [], []
+    for sample in samples:
+        values = _multiplicity_payload(sample, result)
+        counts = _occurrences(sample)
+        if values is not None and counts is not None and (not shared_only or min(counts) > 0):
+            groups.append((sample, values, counts))
+        else:
+            rest.append(sample)
+    return groups, rest
+
+
+def _multiplicity_group(sample: RowDiff, values: dict[str, Any], counts: tuple[int, int], result: TableResult) -> str:
+    ns, nt = counts
+    columns = [*result.key_columns, *result.compared_columns]
+    rows = []
+    for side, total in (("SOURCE", ns), ("TARGET", nt)):
+        cells = f'<td>{side}</td><td class="count-cell {side.lower()}-value">{total}</td>'
+        cells += ''.join(f'<td>{_value(values[c], absent=total == 0)}</td>' for c in columns)
+        rows.append('<tr>' + cells + '</tr>')
+    headers = ("Side", 'Total count <span class="varying-label">≠</span>', *(_text(c) for c in columns))
+    return (f'<article {_sample_attrs([sample])}><div class="group-title">'
+            '<strong>Multiplicity mismatch</strong> '
+            f'<span class="muted">{sample.count} {_KINDS[sample.status]} occurrences · {min(ns, nt)} matched</span></div>'
+            + _table(headers, rows, attrs='class="missing multiplicity-rows"')
+            + '<p class="muted group-note">Total counts for the same comparison fingerprint within the selected scope; '
+              'values shown from the saved excess-side example. Ignored fields are not compared.</p></article>')
+
+
 def _similar_group(column: str, samples: list[RowDiff], result: TableResult) -> str:
     source = sum(s.count for s in samples if s.status == "missing_in_target")
     target = sum(s.count for s in samples if s.status == "missing_in_source")
     rows = []
+    show_totals = any(_occurrences(s) is not None for s in samples)
     for sample in sorted(samples, key=lambda s: s.status != "missing_in_target"):
         is_source = sample.status == "missing_in_target"
         values = {c.column: c.source if is_source else c.target for c in sample.columns}
         side = "SOURCE" if is_source else "TARGET"
         cells = f'<td>{side}</td><td>{_metric(sample.count)}</td>'
+        if show_totals:
+            ns, nt = _occurrences(sample) or (None, None)
+            cells += f'<td>{_metric(ns)}</td><td>{_metric(nt)}</td>'
         for name in result.compared_columns:
             attrs = (f' class="varying-cell {side.lower()}-value"' if name == column else '')
             cells += f'<td{attrs}>{_value(values[name])}</td>'
         rows.append('<tr>' + cells + '</tr>')
-    headers = ("Side", "Count", *(_text(c) + (' <span class="varying-label">≠</span>' if c == column else '')
+    count_headers = ("Residual count", "SOURCE total", "TARGET total") if show_totals else ("Count",)
+    headers = ("Side", *count_headers, *(_text(c) + (' <span class="varying-label">≠</span>' if c == column else '')
                                     for c in result.compared_columns))
     return (f'<article {_sample_attrs(samples)}><div class="group-title">'
             f'<strong>Similar records · 1 differing field · {len(result.compared_columns) - 1} identical fields</strong> '
@@ -231,8 +294,14 @@ def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> 
 
 
 def _compact_samples(result: TableResult) -> str:
-    groups, rest = _group_missing(result)
+    # A shared fingerprint with unequal counts is stronger evidence than similarity.
+    multiplicity, rest = _split_multiplicity(result, result.samples, shared_only=True)
+    groups, rest = _group_missing(result, rest)
     similar, rest, similarity_note = _similar_missing(result, rest)
+    # Keep existing similarity diagnostics for wholly absent payloads, otherwise
+    # show repeated occurrences against zero explicitly.
+    absent, rest = _split_multiplicity(result, rest, shared_only=False)
+    multiplicity.extend(absent)
     changed = [s for s in rest if s.status == "values_differ"]
     body = []
     if changed:
@@ -245,6 +314,10 @@ def _compact_samples(result: TableResult) -> str:
                          _value(col.source) if col else '—', _value(col.target) if col else '—')
                 rows.append(f'<tr {_sample_attrs([sample])}>' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
         body.append('<h4>Changed fields</h4>' + _table(("Key", "Count", "Column", "SOURCE", "TARGET"), rows, attrs='class="changed-fields"'))
+    if multiplicity:
+        body.append('<h4>Multiplicity differences</h4>' +
+                    ''.join(_multiplicity_group(sample, values, counts, result)
+                            for sample, values, counts in multiplicity))
     if groups:
         body.append('<h4>Missing records with identical non-key values</h4>' + ''.join(_common_group(g, result) for g in groups))
     if similar:
@@ -278,8 +351,11 @@ def _samples(result: TableResult) -> str:
     for i, sample in enumerate(result.samples, 1):
         rows = [_row(_text(col.column), _value(col.source, sample.status == "missing_in_source"),
                      _value(col.target, sample.status == "missing_in_target")) for col in sample.columns]
+        counts = _occurrences(sample)
+        count_note = (f'<p class="muted">Fingerprint totals: SOURCE {counts[0]} / TARGET {counts[1]}; '
+                      'the original example below shows only the unmatched occurrence(s).</p>' if counts is not None else '')
         raw.append(f'<article {_sample_attrs([sample])}><h4>{i}. {_KINDS[sample.status]} · ×{_text(sample.count)}</h4>'
-                   f'<p class="key">Key: {_key(sample.key)}</p>' +
+                   f'<p class="key">Key: {_key(sample.key)}</p>' + count_note +
                    _table(("Column", "SOURCE", "TARGET"), rows, attrs='class="diff"') + '</article>')
     return (body + '<div class="compact-view">' + _compact_samples(result) +
             '</div><details class="raw-view"><summary>Detailed · original examples</summary>' + ''.join(raw) + '</details>')
@@ -385,7 +461,7 @@ dl{display:grid;grid-template-columns:minmax(130px,210px) minmax(0,1fr);gap:5px 
 [hidden]{display:none!important}footer{font-size:13px;color:var(--muted)}
 @media(max-width:640px){main{padding:12px}header,.panel,.table-detail{padding:12px}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}}
 @media print{body{background:white;font-size:10pt}main{max-width:none;padding:0}header,.panel,.table-detail{padding:8px;border-color:#bbb}.toolbar,footer a{display:none!important}.scroll{overflow:visible}thead{display:table-header-group}tr,h2,h3,h4,summary{break-inside:avoid}summary{break-after:avoid}table{table-layout:fixed}th,td{padding:4px;min-width:0}th{font-size:9pt}.value{font-size:9pt}.table-detail[hidden]{display:block!important}tr[hidden]{display:table-row!important}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
-header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.similar-rows .varying-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.similar-rows .source-value{background:#fce2e2;color:#982a2a}.similar-rows .target-value{background:#d8f3e3;color:#12613b}.varying-label{color:#78520a;font-weight:750}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
+header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.similar-rows .varying-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.similar-rows .source-value,.multiplicity-rows .source-value{background:#fce2e2;color:#982a2a}.similar-rows .target-value,.multiplicity-rows .target-value{background:#d8f3e3;color:#12613b}.multiplicity-rows .count-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.varying-label{color:#78520a;font-weight:750}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
 @media(max-width:700px){#overview thead{display:none}#overview tbody,#overview tr,#overview td{display:block}#overview tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;border-bottom:1px solid var(--line);padding:8px 0}#overview td{border:0;padding:4px;min-width:0!important;text-align:left!important}#overview td:nth-child(-n+3){grid-column:1/-1}#overview td:nth-child(n+4)::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}.toolbar input[type=search]{min-width:0;width:100%}.detail-nav h2{flex-basis:100%}.changed-fields{min-width:480px}.headline h1{font-size:21px}}
 @media print{.detail-nav button,.run-meta>summary,.raw-view>summary{display:none!important}.filter-example[hidden]{display:table-row!important}article.filter-example[hidden]{display:block!important}.missing{width:100%;min-width:0}.missing td{min-width:0;max-width:none}.raw-view:not([open]){display:none!important}body:not(.detailed) .raw-view{display:none!important}.table-detail:not([open]){padding:8px}.table-detail{break-inside:auto}.table-detail .scroll{overflow:visible}#overview thead{display:table-header-group}#overview tbody{display:table-row-group}#overview tr{display:table-row}#overview td{display:table-cell}#overview td::before{content:none!important}}
 
