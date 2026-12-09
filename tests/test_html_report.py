@@ -43,7 +43,7 @@ def sample_report():
     return RunReport(started_at=now, finished_at=now, period=Period.parse("2026-12-07"),
         source_snapshot={"database": "dwh_prod", "snapshot": "1:1:", "transaction_time": now.isoformat()},
         target_snapshot={"database": "dwh_test", "snapshot": "2:2:", "transaction_time": now.isoformat()},
-        results=[changed, clean, schema, duplicates, skipped, key_change_example()])
+        results=[changed, clean, schema, duplicates, skipped, key_change_example(), multiset_example()])
 
 
 def key_change_example():
@@ -273,3 +273,88 @@ def test_focus_first_issue_and_empty_warning():
     assert 'Empty selection (0/0)' in html
     report.results = [report.results[-1]]
     assert 'id="problems" checked' not in render_html(report)
+
+
+def multiset_example(source=None, target=None):
+    if source is None:
+        source = [("GAS", "1000", "450", None, 1)]
+    if target is None:
+        target = [("GAS", "1000", "455", None, 1)]
+    columns = ["product", "volume", "price", "note"]
+    samples = [RowDiff(status=status, count=row[-1], columns=[
+        ColumnDiff(column=c, **{side: v}) for c, v in zip(columns, row[:-1])])
+        for status, side, rows in (("missing_in_target", "source", source),
+                                   ("missing_in_source", "target", target)) for row in rows]
+    ns, nt = sum(r[-1] for r in source), sum(r[-1] for r in target)
+    return TableResult(table="mart.prices_without_key", status="differ", mode="multiset",
+        schema_status="pass", data_status="fail", source_count=ns, target_count=nt,
+        matched=0, values_differ=0, missing_in_target=ns, missing_in_source=nt,
+        compared_columns=columns, samples=samples)
+
+
+def test_multiset_horizontal_similarity_highlights_only_varying_cells():
+    r = multiset_example()
+    report = sample_report()
+    report.results = [r]
+    original = report.model_dump_json()
+    html = render_html(report)
+    assert report.model_dump_json() == original
+    assert 'Similar records · 1 differing field · 3 identical fields' in html
+    assert 'Varying column: <code>price</code>' in html
+    assert '<table class="missing similar-rows">' in html
+    assert '<td class="varying-cell source-value"><code class="value">&quot;450&quot;</code></td>' in html
+    assert '<td class="varying-cell target-value"><code class="value">&quot;455&quot;</code></td>' in html
+    assert html.count('<td class="varying-cell ') == 2
+    assert '<tr><td>Changed</td><td>0</td><td>0</td></tr>' in html
+    assert '<tr><td>Only SOURCE</td><td>1</td><td>1</td></tr>' in html
+    assert '<tr><td>Only TARGET</td><td>1</td><td>1</td></tr>' in html
+    assert 'no row pairing or identity inferred' in html
+    assert html.count('<table class="missing">') == 0
+    assert 'Detailed · original examples' in html
+    Scan(html)
+
+
+def test_multiset_similarity_group_preserves_all_occurrences_and_null():
+    from dwh_compare.html_report import _similar_missing
+    r = multiset_example(source=[("GAS", "1000", None, "", 4), ("GAS", "1000", "460", "", 2)],
+                         target=[("GAS", "1000", "NULL", "", 3), ("GAS", "1000", "465", "", 1)])
+    groups, rest, note = _similar_missing(r, r.samples)
+    assert groups == [("price", r.samples)] and not rest and not note
+    report = sample_report()
+    report.results = [r]
+    html = render_html(report)
+    assert '6 Only SOURCE / 4 Only TARGET occurrences' in html
+    assert '<td class="varying-cell source-value"><span class="null">NULL</span></td>' in html
+    assert '<td class="varying-cell target-value"><code class="value">&quot;NULL&quot;</code></td>' in html
+    assert html.count('<td class="varying-cell ') == 4
+
+
+def test_multiset_similarity_refuses_overlap_incomplete_and_equal_rows(monkeypatch):
+    from dwh_compare import html_report
+    group = html_report._similar_missing
+    r = multiset_example(target=[("GAS", "1000", "455", None, 1), ("GAS", "2000", "450", None, 1)])
+    groups, rest, note = group(r, r.samples)
+    assert not groups and rest == r.samples and 'Overlapping' in note
+    r = multiset_example()
+    r.samples[1].columns.pop()
+    assert group(r, r.samples) == ([], r.samples, "")
+    r = multiset_example(target=[("GAS", "1000", "450", None, 1)])
+    assert group(r, r.samples) == ([], r.samples, "")
+    r = multiset_example(target=[("OIL", "1000", "455", None, 1)])
+    assert group(r, r.samples) == ([], r.samples, "")
+    r = multiset_example()
+    monkeypatch.setattr(html_report, "_MAX_PROJECTION_CELLS", 1)
+    groups, rest, note = group(r, r.samples)
+    assert not groups and rest == r.samples and 'work limit' in note
+
+
+def test_multiset_similarity_escapes_values_and_keeps_unrelated_examples():
+    r = multiset_example(target=[("GAS", "1000", '<img src=x>', None, 1), ("OIL", "500", "900", "other", 1)])
+    report = sample_report()
+    report.results = [r]
+    html = render_html(report)
+    assert html.count('<table class="missing similar-rows">') == 1
+    assert html.count('<table class="missing">') == 1
+    assert 'Only TARGET · 1 saved occurrences' in html
+    assert 'img' not in Scan(html).tags
+    assert '&lt;img src=x&gt;' in html

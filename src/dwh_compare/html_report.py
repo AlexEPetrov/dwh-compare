@@ -131,6 +131,89 @@ def _common_group(samples: list[RowDiff], result: TableResult) -> str:
             '<p class="muted group-note">Equal non-key values in saved examples; no row pairing inferred.</p></article>')
 
 
+# Bound projection work even when sample_limit is unlimited. The exact report
+# and original examples remain available if diagnostic grouping is skipped.
+_MAX_PROJECTION_CELLS = 2_000_000
+
+
+def _similar_missing(result: TableResult, samples: list[RowDiff]) -> tuple[
+        list[tuple[str, list[RowDiff]]], list[RowDiff], str]:
+    """Group unkeyed residual examples equal in all but one compared field.
+
+    A group is diagnostic only. Overlapping projections are left ungrouped
+    rather than assigning a row to an arbitrary candidate. No hashes, fuzzy
+    equality, or inferred row identity; retain every original multiplicity.
+    """
+    columns = result.compared_columns
+    if result.mode != "multiset" or result.key_columns or len(columns) < 2:
+        return [], samples, ""
+    if len(set(columns)) != len(columns):
+        return [], samples, ""
+    records = []
+    for i, sample in enumerate(samples):
+        if sample.key or sample.count <= 0 or sample.status not in ("missing_in_target", "missing_in_source"):
+            continue
+        side = "source" if sample.status == "missing_in_target" else "target"
+        values = {c.column: getattr(c, side) for c in sample.columns}
+        if (len(values) != len(sample.columns) or set(values) != set(columns)
+                or any(v is not None and not isinstance(v, str) for v in values.values())):
+            continue
+        records.append((i, tuple(values[c] for c in columns)))
+    width = len(columns)
+    if len(records) * width * width > _MAX_PROJECTION_CELLS:
+        return [], samples, "Similar-record diagnostics skipped: saved examples exceed the work limit."
+    candidates = []
+    participation = Counter()
+    for pos, column in enumerate(columns):
+        buckets = defaultdict(list)
+        for i, values in records:
+            buckets[values[:pos] + values[pos + 1:]].append((i, values[pos]))
+        for bucket in buckets.values():
+            source = {v for i, v in bucket if samples[i].status == "missing_in_target"}
+            target = {v for i, v in bucket if samples[i].status == "missing_in_source"}
+            # Residuals with exactly equal full payload on opposite sides are
+            # not evidence of a varying field. Do not reinterpret them.
+            if not source or not target or source & target:
+                continue
+            indices = [i for i, _ in bucket]
+            candidates.append((column, indices))
+            participation.update(indices)
+    groups = []
+    grouped = set()
+    for column, indices in candidates:
+        if any(participation[i] != 1 for i in indices):
+            continue
+        groups.append((column, [samples[i] for i in indices]))
+        grouped.update(indices)
+    note = ("Overlapping similar-record candidates left ungrouped; no arbitrary pairing."
+            if any(n > 1 for n in participation.values()) else "")
+    return groups, [s for i, s in enumerate(samples) if i not in grouped], note
+
+
+def _similar_group(column: str, samples: list[RowDiff], result: TableResult) -> str:
+    source = sum(s.count for s in samples if s.status == "missing_in_target")
+    target = sum(s.count for s in samples if s.status == "missing_in_source")
+    rows = []
+    for sample in sorted(samples, key=lambda s: s.status != "missing_in_target"):
+        is_source = sample.status == "missing_in_target"
+        values = {c.column: c.source if is_source else c.target for c in sample.columns}
+        side = "SOURCE" if is_source else "TARGET"
+        cells = f'<td>{side}</td><td>{_metric(sample.count)}</td>'
+        for name in result.compared_columns:
+            attrs = (f' class="varying-cell {side.lower()}-value"' if name == column else '')
+            cells += f'<td{attrs}>{_value(values[name])}</td>'
+        rows.append('<tr>' + cells + '</tr>')
+    headers = ("Side", "Count", *(_text(c) + (' <span class="varying-label">≠</span>' if c == column else '')
+                                    for c in result.compared_columns))
+    return (f'<article {_sample_attrs(samples)}><div class="group-title">'
+            f'<strong>Similar records · 1 differing field · {len(result.compared_columns) - 1} identical fields</strong> '
+            f'<span class="muted">{source} Only SOURCE / {target} Only TARGET occurrences</span></div>'
+            f'<p class="muted">Varying column: <code>{_text(column)}</code></p>'
+            + _table(headers, rows, attrs='class="missing similar-rows"')
+            + '<p class="muted group-note">Diagnostic similarity in saved examples only; '
+              'no row pairing or identity inferred. Counts and comparison status are unchanged.</p></article>')
+
+
 def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> str:
     if not samples:
         return ''
@@ -149,6 +232,7 @@ def _missing_table(samples: list[RowDiff], result: TableResult, status: str) -> 
 
 def _compact_samples(result: TableResult) -> str:
     groups, rest = _group_missing(result)
+    similar, rest, similarity_note = _similar_missing(result, rest)
     changed = [s for s in rest if s.status == "values_differ"]
     body = []
     if changed:
@@ -163,6 +247,11 @@ def _compact_samples(result: TableResult) -> str:
         body.append('<h4>Changed fields</h4>' + _table(("Key", "Count", "Column", "SOURCE", "TARGET"), rows, attrs='class="changed-fields"'))
     if groups:
         body.append('<h4>Missing records with identical non-key values</h4>' + ''.join(_common_group(g, result) for g in groups))
+    if similar:
+        body.append('<h4>Similar missing records (diagnostic)</h4>' +
+                    ''.join(_similar_group(column, samples, result) for column, samples in similar))
+    if similarity_note:
+        body.append(f'<p class="muted">{_text(similarity_note)}</p>')
     for status in ("missing_in_target", "missing_in_source"):
         body.append(_missing_table([s for s in rest if s.status == status], result, status))
     return ''.join(body)
@@ -296,7 +385,7 @@ dl{display:grid;grid-template-columns:minmax(130px,210px) minmax(0,1fr);gap:5px 
 [hidden]{display:none!important}footer{font-size:13px;color:var(--muted)}
 @media(max-width:640px){main{padding:12px}header,.panel,.table-detail{padding:12px}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}}
 @media print{body{background:white;font-size:10pt}main{max-width:none;padding:0}header,.panel,.table-detail{padding:8px;border-color:#bbb}.toolbar,footer a{display:none!important}.scroll{overflow:visible}thead{display:table-header-group}tr,h2,h3,h4,summary{break-inside:avoid}summary{break-after:avoid}table{table-layout:fixed}th,td{padding:4px;min-width:0}th{font-size:9pt}.value{font-size:9pt}.table-detail[hidden]{display:block!important}tr[hidden]{display:table-row!important}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
-header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
+header{padding:16px 20px}.headline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.headline h1{font-size:25px;margin:0}.run-line{margin:8px 0;color:var(--muted)}.run-counts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}.run-counts .badge{font-size:13px}.run-meta{margin-top:10px;color:var(--muted)}.run-meta summary{font-size:13px}.reason{font-weight:650;font-size:16px}.problem-reason{font-size:13px;color:var(--muted)}.overview-link[aria-current=true]{font-weight:750;text-decoration:underline}.overview-link{display:inline-block;overflow-wrap:anywhere}.detail-nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}.detail-nav h2{margin:0;flex:1}.toolbar select,.detail-nav button,.toolbar button{border:1px solid #aebdcd;border-radius:5px;background:white;padding:6px 10px;color:var(--ink)}.compact-view article,.raw-view article{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:6px}.group-title{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.group-note{font-size:12px;margin:6px 0}.compact-view h4{margin:16px 0 6px}.key-diff td:nth-child(n+3){background:#fff1d3}.changed-fields td:nth-child(4){background:#fff3f3}.changed-fields td:nth-child(5){background:#ecf8f0}.missing{width:max-content;min-width:100%}.missing td{max-width:300px;min-width:80px}.similar-rows .varying-cell{font-weight:750;box-shadow:inset 0 -2px #b7791f}.similar-rows .source-value{background:#fce2e2;color:#982a2a}.similar-rows .target-value{background:#d8f3e3;color:#12613b}.varying-label{color:#78520a;font-weight:750}.detailed .compact-view{display:none}.raw-view{margin-top:14px}.table-detail{scroll-margin-top:12px}.table-detail summary strong{font-size:16px}.table-detail:not([open]){padding:10px 16px}.table-detail .value{font-size:.92em}#overview td:first-child{min-width:190px}#overview td:nth-child(2){min-width:78px}#overview td:nth-child(n+4){text-align:right}.empty-filter{padding:12px}.table-detail .detail-body>details:not([open]){margin:8px 0}.raw-view:not([open]){padding-top:8px}
 @media(max-width:700px){#overview thead{display:none}#overview tbody,#overview tr,#overview td{display:block}#overview tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;border-bottom:1px solid var(--line);padding:8px 0}#overview td{border:0;padding:4px;min-width:0!important;text-align:left!important}#overview td:nth-child(-n+3){grid-column:1/-1}#overview td:nth-child(n+4)::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}.toolbar input[type=search]{min-width:0;width:100%}.detail-nav h2{flex-basis:100%}.changed-fields{min-width:480px}.headline h1{font-size:21px}}
 @media print{.detail-nav button,.run-meta>summary,.raw-view>summary{display:none!important}.filter-example[hidden]{display:table-row!important}article.filter-example[hidden]{display:block!important}.missing{width:100%;min-width:0}.missing td{min-width:0;max-width:none}.raw-view:not([open]){display:none!important}body:not(.detailed) .raw-view{display:none!important}.table-detail:not([open]){padding:8px}.table-detail{break-inside:auto}.table-detail .scroll{overflow:visible}#overview thead{display:table-header-group}#overview tbody{display:table-row-group}#overview tr{display:table-row}#overview td{display:table-cell}#overview td::before{content:none!important}}
 
